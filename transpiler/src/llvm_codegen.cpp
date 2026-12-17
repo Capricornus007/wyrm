@@ -50,6 +50,11 @@ public:
             return "void";
         } else if(auto* ptr = bimple::downcast<bimple::pointer>(type)) {
             return "ptr";
+        } else if(auto* ptr = bimple::downcast<bimple::struct_type>(type)) {
+            // MLFS patch: LLVM literal struct type
+            std::vector<std::string> parts;
+            for(auto& f : ptr->fields) parts.push_back(generate_type(f));
+            return fmt::format("{{{}}}", fmt::format("{}", fmt::join(parts, ", ")));
         } else {
             VERIFY(false, "Unhandled type", type->tag);
             __builtin_unreachable();
@@ -66,6 +71,9 @@ public:
         } else if(auto* ptr = bimple::downcast<bimple::real_constant>(atom)) {
             return ptr->to_string(); // FIXME
         } else {
+            // MLFS: virtual dispatch mem_ref args are intentionally unsupported.
+            // Emitting a multi-instruction load here would corrupt call IR syntax.
+            VERIFY(false, "Unhandled atom (virtual dispatch not supported)", atom->tag);
             VERIFY(false, "Unhandled atom", atom->tag);
             __builtin_unreachable();
         }
@@ -211,6 +219,15 @@ public:
         switch(assignment->op) {
             case bimple::operators::assign:
                 return generate_basic_assign(assignment);
+            // MLFS patch: struct field access -> extractvalue
+            case bimple::operators::field_ref:
+                return fmt::format(
+                    "{} = extractvalue {} {}, {}",
+                    generate_atom(assignment->lhs),
+                    generate_type(assignment->rhs->type),
+                    generate_atom(assignment->rhs),
+                    assignment->field_index
+                );
             case bimple::operators::mem_ref:
                 {
                     auto* memref = VERIFY(bimple::downcast<bimple::mem_ref>(assignment->rhs));
@@ -570,26 +587,49 @@ public:
                 return "ret void";
             }
         } else if(auto* ptr = bimple::downcast<bimple::call>(statement)) {
-            // FIXME libassert issue due to a pragma when this was inlined...?
-            auto* fnptr = VERIFY(bimple::downcast<bimple::pointer>(ptr->fn->type));
-            return fmt::format(
+            // MLFS patch: callee may be pointer(function) or directly function
+            // (C++ member functions come through METHOD_TYPE).
+            const bimple::type* fn_type = ptr->fn->type.get();
+            if(auto* fnptr = bimple::downcast<bimple::pointer>(ptr->fn->type)) {
+                fn_type = fnptr->target_type.get();
+            }
+            auto* fnty = VERIFY(bimple::downcast<bimple::function_type>(fn_type));
+            // MLFS patch: member call passes `this` as ptr, but by-value struct args
+            // need alloca+store to materialize an address.
+            std::vector<std::string> prologue;
+            std::vector<std::string> call_args;
+            for(std::size_t i = 0; i < ptr->args.size(); ++i) {
+                const auto& arg = ptr->args[i];
+                std::string arg_ty = generate_type(arg->type);
+                std::string arg_val = generate_atom(arg);
+                bool expect_ptr = i < ptr->expected_args.size()
+                    && !!bimple::downcast<bimple::pointer>(ptr->expected_args[i].get());
+                bool is_struct = !!bimple::downcast<bimple::struct_type>(arg->type);
+                if(expect_ptr && is_struct) {
+                    auto slot = new_temp();
+                    prologue.push_back(fmt::format("{} = alloca {}", slot, arg_ty));
+                    prologue.push_back(fmt::format("store {} {}, ptr {}", arg_ty, arg_val, slot));
+                    call_args.push_back(fmt::format("ptr noundef {}", slot));
+                } else {
+                    call_args.push_back(fmt::format("{} noundef {}", arg_ty, arg_val));
+                }
+            }
+            std::string call_line = fmt::format(
                 "{} = call noundef {} {}({})",
                 generate_atom(ptr->lhs),
-                generate_type(
-                    VERIFY(
-                        bimple::downcast<bimple::function_type>(
-                            fnptr->target_type
-                        )
-                    )->return_type
-                ),
+                generate_type(fnty->return_type),
                 generate_atom(ptr->fn),
-                format_list(
-                    ptr->args,
-                    [this] (const std::unique_ptr<bimple::atom>& arg) {
-                        return fmt::format("{} noundef {}", generate_type(arg->type), generate_atom(arg));
-                    }
-                )
+                fmt::format("{}", fmt::join(call_args, ", "))
             );
+            prologue.push_back(call_line);
+            {
+                std::string result;
+                for(std::size_t i = 0; i < prologue.size(); ++i) {
+                    if(i) result += '\n';
+                    result += prologue[i];
+                }
+                return result;
+            }
         } else {
             VERIFY(false, "Unhandled statement", statement->tag);
             __builtin_unreachable();

@@ -159,6 +159,31 @@ namespace bimple {
         }
     };
 
+    // MLFS patch: GCC RECORD_TYPE (C/C++ struct/class) support.
+    // Fields are emitted as an LLVM literal struct { ... } in codegen.
+    struct struct_type : public type {
+        std::vector<std::unique_ptr<type>> fields;
+        struct_type(std::vector<std::unique_ptr<type>>&& fields, std::size_t size) :
+            type(struct_tag(), size),
+            fields(std::move(fields)) {}
+        std::string to_string() const override {
+            return fmt::format("struct{{{}}}", format_list(
+                fields,
+                [] (const std::unique_ptr<type>& f) { return f->to_string(); }
+            ));
+        }
+        bool operator==(const struct_type& other) const {
+            if(fields.size() != other.fields.size()) return false;
+            for(std::size_t i = 0; i < fields.size(); ++i) {
+                if(!(*fields[i] == *other.fields[i])) return false;
+            }
+            return true;
+        }
+        static constexpr type_tag struct_tag() {
+            return type_tag::struct_type;
+        }
+    };
+
     struct function_type : public type {
         std::unique_ptr<type> return_type;
         std::vector<std::unique_ptr<type>> args;
@@ -200,6 +225,8 @@ namespace bimple {
             return *self == *downcast<pointer>(&other);
         } else if(auto* self = downcast<real>(this)) {
             return *self == *downcast<real>(&other);
+        } else if(auto* self = downcast<struct_type>(this)) {
+            return *self == *downcast<struct_type>(&other);
         } else if(auto* self = downcast<function_type>(this)) {
             return *self == *downcast<function_type>(&other);
         } else {
@@ -389,6 +416,7 @@ namespace bimple {
         mem_ref,
         bit_not,
         neg,
+        field_ref, // MLFS patch: COMPONENT_REF (struct field access -> extractvalue)
     };
 
     inline std::string to_string(operators op) {
@@ -440,6 +468,8 @@ namespace bimple {
                 return "~";
             case neg:
                 return "-";
+            case field_ref:
+                return "[field_ref]";
             default:
                 VERIFY(false, "Unhandled operator", op);
                 __builtin_unreachable();
@@ -478,14 +508,17 @@ namespace bimple {
     struct unary_assignment : public assignment {
         std::unique_ptr<atom> rhs;
         operators op;
+        std::size_t field_index = 0; // MLFS patch: index for field_ref (extractvalue)
         unary_assignment(
             std::unique_ptr<atom>&& lhs,
             std::unique_ptr<atom>&& rhs,
-            operators op
+            operators op,
+            std::size_t field_index = 0
         ) :
             assignment(struct_tag(), std::move(lhs)),
             rhs(std::move(rhs)),
-            op(op) {};
+            op(op),
+            field_index(field_index) {};
 
         std::string to_string(bool types = false) const override {
             return fmt::format(
@@ -504,16 +537,20 @@ namespace bimple {
         std::unique_ptr<atom> fn;
         std::unique_ptr<atom> lhs;
         std::vector<std::unique_ptr<atom>> args;
+        // MLFS patch: callee's expected parameter types (from gimple_call_fntype)
+        std::vector<std::unique_ptr<type>> expected_args;
 
         call(
             std::unique_ptr<atom>&& fn,
             std::unique_ptr<atom>&& lhs,
-            std::vector<std::unique_ptr<atom>>&& args
+            std::vector<std::unique_ptr<atom>>&& args,
+            std::vector<std::unique_ptr<type>>&& expected_args = {}
         ) :
             statement(struct_tag()),
             fn(std::move(fn)),
             lhs(std::move(lhs)),
-            args(std::move(args)) {}
+            args(std::move(args)),
+            expected_args(std::move(expected_args)) {}
 
         std::string to_string(bool types = false) const override {
             std::ostringstream s;

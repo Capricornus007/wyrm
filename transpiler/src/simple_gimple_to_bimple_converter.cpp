@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <new>
@@ -69,7 +70,14 @@ public:
         return TREE_INT_CST_LOW(TYPE_SIZE(type));
     }
 
+    // MLFS patch: depth guard for self-referential types (vtable pointers in C++ classes)
+    unsigned type_depth = 0;
     std::unique_ptr<bimple::type> generate_type(tree type) {
+        if(type_depth > 8) {
+            return std::make_unique<bimple::pointer>(std::make_unique<bimple::void_type>(), type_size(type));
+        }
+        ++type_depth;
+        struct DepthGuard { unsigned& d; ~DepthGuard(){ --d; } } depth_guard{type_depth};
         switch(TREE_CODE(type)) {
             case VOID_TYPE:
                 return std::make_unique<bimple::void_type>();
@@ -83,14 +91,44 @@ public:
                 return std::make_unique<bimple::real>(unsigned(TYPE_PRECISION(type)), type_size(type));
             case POINTER_TYPE:
                 return std::make_unique<bimple::pointer>(generate_type(TREE_TYPE(type)), type_size(type));
+            // MLFS patch: C++ reference behaves as a pointer in LLVM IR
+            case REFERENCE_TYPE:
+                return std::make_unique<bimple::pointer>(generate_type(TREE_TYPE(type)), type_size(type));
+            // MLFS patch: enum behaves as its underlying integer
+            case ENUMERAL_TYPE:
+                return std::make_unique<bimple::integer>(unsigned(TYPE_PRECISION(type)), !!TYPE_UNSIGNED(type), type_size(type));
+            // MLFS patch: GCC RECORD_TYPE = C/C++ struct/class. Expand FIELD_DECL chain.
+            case RECORD_TYPE:
+                {
+                    std::vector<std::unique_ptr<bimple::type>> fields;
+                    // Skip zero-width / artificial base fields only when they carry no storage.
+                    for(tree f = TYPE_FIELDS(type); f != NULL_TREE; f = DECL_CHAIN(f)) {
+                        if(TREE_CODE(f) == FIELD_DECL) {
+                            fields.push_back(generate_type(TREE_TYPE(f)));
+                        }
+                    }
+                    return std::make_unique<bimple::struct_type>(std::move(fields), type_size(type));
+                }
+            // MLFS patch: C++ METHOD_TYPE - args come from TYPE_ARG_TYPES, not DECL_ARGUMENTS
+            case METHOD_TYPE:
+                {
+                    auto return_type = generate_type(TREE_TYPE(type));
+                    std::vector<std::unique_ptr<bimple::type>> args;
+                    for(tree t = TYPE_ARG_TYPES(type); t != NULL_TREE && t != void_list_node; t = TREE_CHAIN(t)) {
+                        args.push_back(generate_type(TREE_VALUE(t)));
+                    }
+                    return std::make_unique<bimple::function_type>(std::move(return_type), std::move(args));
+                }
             case FUNCTION_TYPE:
                 {
                     auto return_type = generate_type(TREE_TYPE(type));
                     std::vector<std::unique_ptr<bimple::type>> args;
-                    tree arg = DECL_ARGUMENTS(type);
-                    while(arg) {
-                        args.push_back(generate_type(TREE_TYPE(arg)));
-                        arg = DECL_CHAIN(arg);
+                    // MLFS patch: use TYPE_ARG_TYPES (not DECL_ARGUMENTS) - the latter
+                    // segfaults on type nodes reached via vtable RECORD fields.
+                    if(TYPE_ARG_TYPES(type) != NULL_TREE) {
+                        for(tree t = TYPE_ARG_TYPES(type); t != NULL_TREE && t != void_list_node; t = TREE_CHAIN(t)) {
+                            args.push_back(generate_type(TREE_VALUE(t)));
+                        }
                     }
                     return std::make_unique<bimple::function_type>(
                         std::move(return_type),
@@ -109,6 +147,13 @@ public:
 
     std::string get_identifier_value(tree node) {
         switch(TREE_CODE(node)) {
+            case PARM_DECL:
+            case VAR_DECL:
+            case FIELD_DECL:
+                if(DECL_NAME(node) != NULL_TREE) {
+                    return gcc_str(DECL_NAME(node)->identifier.id.str);
+                }
+                return "_anon";
             case IDENTIFIER_NODE:
                 return gcc_str(DECL_NAME(node)->identifier.id.str);
             case SSA_NAME:
@@ -135,6 +180,10 @@ public:
             case FUNCTION_DECL:
                 // TODO Probably wrong
                 return gcc_str(DECL_ASSEMBLER_NAME(node)->identifier.id.str);
+            // MLFS patch: &param (e.g. C++ implicit `this` for member calls)
+            case PARM_DECL:
+            case VAR_DECL:
+                return get_identifier_value(node);
             default:
                 VERIFY(
                     false,
@@ -149,6 +198,9 @@ public:
         switch(TREE_CODE(node)) {
             case IDENTIFIER_NODE:
             case SSA_NAME:
+            // MLFS patch: function parameters and locals as variables
+            case PARM_DECL:
+            case VAR_DECL:
                 return std::make_unique<bimple::variable>(
                     get_identifier_value(node),
                     generate_type(TREE_TYPE(node))
@@ -169,12 +221,36 @@ public:
                     generate_atom(TREE_OPERAND(node, 1)),
                     generate_type(TREE_TYPE(node))
                 );
+            // MLFS patch: virtual dispatch - use the resolved call expression.
+            case OBJ_TYPE_REF:
+                return generate_atom(OBJ_TYPE_REF_EXPR(node));
             case ADDR_EXPR:
                 // seems to be used for referencing storage or global items, e.g. function names
-                return std::make_unique<bimple::addr_expr>(
-                    get_referenced_value(TREE_OPERAND(node, 0)),
-                    generate_type(TREE_TYPE(node))
-                );
+                {
+                    tree op = TREE_OPERAND(node, 0);
+                    // MLFS patch: &PARAM_DECL -> variable atom (LLVM %name), not global @name.
+                    // This fixes member calls like S::f(&s) where s is a parameter.
+                    if(TREE_CODE(op) == PARM_DECL || TREE_CODE(op) == VAR_DECL) {
+                        return std::make_unique<bimple::variable>(
+                            get_identifier_value(op),
+                            generate_type(TREE_TYPE(node))
+                        );
+                    }
+                    // MLFS patch: &FUNCTION_DECL -> pointer-to-function type, not raw TREE_TYPE
+                    if(TREE_CODE(op) == FUNCTION_DECL) {
+                        return std::make_unique<bimple::addr_expr>(
+                            get_referenced_value(op),
+                            std::make_unique<bimple::pointer>(
+                                generate_type(TREE_TYPE(op)),
+                                type_size(TREE_TYPE(node))
+                            )
+                        );
+                    }
+                    return std::make_unique<bimple::addr_expr>(
+                        get_referenced_value(op),
+                        generate_type(TREE_TYPE(node))
+                    );
+                }
             default:
                 VERIFY(
                     false,
@@ -262,12 +338,28 @@ public:
         );
     }
 
+    // MLFS patch: find a field's index in a RECORD_TYPE's FIELD_DECL chain
+    std::size_t field_index(tree record_type, tree field) {
+        std::size_t idx = 0;
+        for(tree f = TYPE_FIELDS(record_type); f != NULL_TREE; f = DECL_CHAIN(f)) {
+            if(f == field) return idx;
+            if(TREE_CODE(f) == FIELD_DECL) ++idx;
+        }
+        return 0;
+    }
+
     std::unique_ptr<bimple::unary_assignment> generate_unary_assignment(gassign* statement) {
         tree_code code = gimple_assign_rhs_code(statement);
         tree lhs = gimple_assign_lhs(statement);
         tree rhs = gimple_assign_rhs1(statement);
         bimple::operators op;
+        std::size_t fidx = 0;
         switch(code) {
+            // MLFS patch: struct field access (s.x) -> extractvalue
+            case COMPONENT_REF:
+                op = bimple::operators::field_ref;
+                fidx = field_index(TREE_TYPE(TREE_OPERAND(rhs, 0)), TREE_OPERAND(rhs, 1));
+                break;
             case INTEGER_CST:
             case REAL_CST:
             case NOP_EXPR:
@@ -293,10 +385,13 @@ public:
                 );
                 __builtin_unreachable();
         }
+        // For COMPONENT_REF the meaningful operand is the base object, not the FIELD_DECL node.
+        tree atom_rhs = (code == COMPONENT_REF) ? TREE_OPERAND(rhs, 0) : rhs;
         return std::make_unique<bimple::unary_assignment>(
             generate_atom(lhs),
-            generate_atom(rhs),
-            op
+            generate_atom(atom_rhs),
+            op,
+            fidx
         );
     }
 
@@ -322,20 +417,24 @@ public:
     std::unique_ptr<bimple::call> generate_call(gcall* statement) {
         tree lhs = gimple_call_lhs(statement);
         tree fun = gimple_call_fn(statement);
-        // VERIFY(
-        //     false,
-        //     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-        //     get_tree_code_name(TREE_CODE(fun))
-        // );
         std::vector<std::unique_ptr<bimple::atom>> args;
         for(int i = 0; i < gimple_call_num_args(statement); i++){
             tree arg = gimple_call_arg(statement, i);
             args.push_back(generate_atom(arg));
         }
+        // MLFS patch: record callee's expected parameter types
+        std::vector<std::unique_ptr<bimple::type>> expected_args;
+        tree fntype = gimple_call_fntype(statement);
+        if(fntype && (TREE_CODE(fntype) == FUNCTION_TYPE || TREE_CODE(fntype) == METHOD_TYPE)) {
+            for(tree t = TYPE_ARG_TYPES(fntype); t != NULL_TREE && t != void_list_node; t = TREE_CHAIN(t)) {
+                expected_args.push_back(generate_type(TREE_VALUE(t)));
+            }
+        }
         return std::make_unique<bimple::call>(
             generate_atom(fun),
             generate_atom(lhs),
-            std::move(args)
+            std::move(args),
+            std::move(expected_args)
         );
     }
 
