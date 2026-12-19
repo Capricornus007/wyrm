@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -81,8 +82,13 @@ std::string stringify_real_cst(const_tree node) {
         ASSERT(map.contains({precision, !!d.signalling}), precision, !!d.signalling);
         return std::string(map.at({precision, !!d.signalling}));
     }
-    char string[64];
-    // real_to_hexadecimal(string, &d, sizeof(string), 0, 1);
-    real_to_decimal(string, &d, sizeof(string), 0, 1);
+    // MLFS P2-5: a 64-byte decimal buffer can be too small for an exact
+    // round-trip of x86_fp80/fp128 constants (GCC would silently emit fewer
+    // digits).  Use a hexadecimal literal, which represents the full
+    // significand exactly, and check the buffer was not truncated.
+    char string[128];
+    real_to_hexadecimal(string, &d, sizeof(string), 0, 1);
+    VERIFY(std::strlen(string) + 1 < sizeof(string),
+           "floating-point constant hex literal truncated (buffer too small)");
     return string;
 }

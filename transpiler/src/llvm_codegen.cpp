@@ -165,7 +165,18 @@ public:
         auto* r_int = bimple::downcast<bimple::integer>(assignment->rhs->type);
         if(l_int && r_int) {
             if(l_int->bits == r_int->bits) { // note: sign check not needed as llvm ints don't have signs
-                // raw copy
+                // MLFS P2-3: an SSA copy needs no instruction.  The old
+                // `or <ty> x, 0` was redundant and propagated poison to
+                // noundef boundaries.  Alias the names instead; GIMPLE SSA
+                // guarantees each lhs is assigned exactly once.
+                auto* lv = bimple::downcast<bimple::variable>(assignment->lhs);
+                auto* rv = bimple::downcast<bimple::variable>(assignment->rhs);
+                if(lv && rv) {
+                    VERIFY(name_map.contains(rv->name), "SSA copy source not defined");
+                    name_map[lv->name] = name_map[rv->name];
+                    return ""; // alias only; blank line is ignored by the IR parser
+                }
+                // Constant rhs: materialize a fresh value with a plain copy.
                 return fmt::format(
                     "{} = or {} {}, 0",
                     lhs,
@@ -869,7 +880,7 @@ public:
                 phi.values,
                 [this, &phi] (const std::pair<int, bimple::variable>& pair) {
                     const auto& [src, var] = pair;
-                    ASSERT(*phi.result.type == *var.type);
+                    VERIFY(*phi.result.type == *var.type, "phi operand type mismatch");
                     return fmt::format(
                         "[ {}, %{} ]",
                         llvm_name(var.name),
@@ -882,19 +893,26 @@ public:
 
     std::string generate_terminator(const bimple::basic_block& bb) {
         if(bb.successors.size() == 1) {
-            // Assuming fallthrough TODO
+            // MLFS P2-4: a fallthrough block must not end with a conditional.
+            VERIFY(bb.statements.empty() || bb.statements.back()->tag != bimple::statement_tag::cond,
+                   "conditional block has only one successor (broken edge mapping)");
             return fmt::format("br label %{}", llvm_bb(bb.successors[0]));
         } else if(bb.successors.size() == 2) {
-            // assuming branch TODO
-            auto* cond = VERIFY(bimple::downcast<bimple::cond>(bb.statements.back()));
+            // MLFS P2-4: a two-successor block must end with a conditional
+            // whose temp was generated in generate_cond.
+            VERIFY(!bb.statements.empty(), "two-successor block has no statements");
+            auto* cond = VERIFY(bimple::downcast<bimple::cond>(bb.statements.back()),
+                                "two-successor block must end with a conditional");
+            auto it = cond_temps.find(cond);
+            VERIFY(it != cond_temps.end(), "conditional temp not generated");
             return fmt::format(
                 "br i1 {}, label %{}, label %{}",
-                cond_temps.at(cond),
+                it->second,
                 llvm_bb(bb.successors[0]),
                 llvm_bb(bb.successors[1])
             );
         } else {
-            VERIFY(false, bb.index, bb.successors.size());
+            VERIFY(false, "unexpected successor count", bb.index, bb.successors.size());
             __builtin_unreachable();
         }
     }
@@ -1046,7 +1064,16 @@ private:
             lines.push_back(fmt::format("{} = ptrtoint ptr {} to i64", t, v));
             return fmt::format("i64 {}", t);
         }
-        return fmt::format("{} {}", generate_type(off->type), v);
+        // MLFS P1-7: GEP indices are i64.  A narrower SSA offset would be
+        // implicitly sign-extended by LLVM, which does not match GIMPLE's
+        // unsigned byte offsets.  Extend explicitly with the correct sign.
+        auto* oi = VERIFY(bimple::downcast<bimple::integer>(off->type),
+                          "non-integer mem_ref offset not supported", off->type->tag);
+        if(oi->bits == 64) return fmt::format("i64 {}", v);
+        auto ext = new_temp();
+        lines.push_back(fmt::format("{} = {} {} {} to i64",
+            ext, oi->is_unsigned ? "zext" : "sext", generate_type(off->type), v));
+        return fmt::format("i64 {}", ext);
     }
 
     std::string new_temp() {

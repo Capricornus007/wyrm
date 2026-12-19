@@ -100,10 +100,17 @@ public:
             // MLFS patch: GCC RECORD_TYPE = C/C++ struct/class. Expand FIELD_DECL chain.
             case RECORD_TYPE:
                 {
+                    // MLFS P2-1: an LLVM literal struct cannot model GCC's
+                    // packed layout or bit-field packing.  Refuse loudly
+                    // instead of silently producing a wrong memory layout.
+                    VERIFY(!TYPE_PACKED(type),
+                           "packed struct layout not supported (LLVM literal struct layout would differ)");
                     std::vector<std::unique_ptr<bimple::type>> fields;
                     // Skip zero-width / artificial base fields only when they carry no storage.
                     for(tree f = TYPE_FIELDS(type); f != NULL_TREE; f = DECL_CHAIN(f)) {
                         if(TREE_CODE(f) == FIELD_DECL) {
+                            VERIFY(!DECL_PACKED(f) && !DECL_BIT_FIELD(f),
+                                   "packed/bit-field struct member not supported (LLVM literal struct layout would differ)");
                             tree ft = TREE_TYPE(f);
                             // MLFS: flatten nested record fields so o.i.v = flat index
                             if(TREE_CODE(ft) == RECORD_TYPE) {
@@ -222,6 +229,15 @@ public:
             // MLFS patch: function parameters and locals as variables
             case PARM_DECL:
             case VAR_DECL:
+                // MLFS P2-2: file-scope/static variables have no storage emitted
+                // by the backend (only `external global i8` symbols for address
+                // references).  A read-by-value would become an undefined SSA
+                // register or a bogus global value, so refuse loudly.
+                if(TREE_CODE(node) == VAR_DECL && (TREE_STATIC(node) || DECL_EXTERNAL(node))) {
+                    VERIFY(false,
+                           "global/static variable read by value not supported (no storage/initializer emitted)",
+                           get_identifier_value(node));
+                }
                 return std::make_unique<bimple::variable>(
                     get_identifier_value(node),
                     generate_type(TREE_TYPE(node))
@@ -268,6 +284,14 @@ public:
                     if(TREE_CODE(op) == VAR_DECL
                        && (TREE_STATIC(op) || DECL_EXTERNAL(op))
                        && !(DECL_CONTEXT(op) && TREE_CODE(DECL_CONTEXT(op)) == FUNCTION_DECL)) {
+                        // MLFS P2-2: a scalar/string initializer on a global
+                        // would be silently dropped (only `external global`
+                        // declarations are emitted).  CONSTRUCTOR inits (e.g.
+                        // vtables provided by the link) are allowed.
+                        tree init = DECL_INITIAL(op);
+                        VERIFY(init == NULL_TREE || TREE_CODE(init) == CONSTRUCTOR,
+                               "global variable with initializer not supported (initializer would be silently ignored)",
+                               get_referenced_value(op));
                         return std::make_unique<bimple::addr_expr>(
                             get_referenced_value(op),
                             generate_type(TREE_TYPE(node)),
@@ -539,11 +563,22 @@ public:
         // MLFS patch: record callee's expected parameter types
         std::vector<std::unique_ptr<bimple::type>> expected_args;
         tree fntype = gimple_call_fntype(statement);
+        // MLFS P1-6: GCC terminates TYPE_ARG_TYPES with void_list_node for
+        // prototyped (non-variadic) functions, but with NULL_TREE for `...`.
+        bool is_variadic = false;
         if(fntype && (TREE_CODE(fntype) == FUNCTION_TYPE || TREE_CODE(fntype) == METHOD_TYPE)) {
             for(tree t = TYPE_ARG_TYPES(fntype); t != NULL_TREE && t != void_list_node; t = TREE_CHAIN(t)) {
+                if(TREE_CHAIN(t) == NULL_TREE) is_variadic = true;
                 expected_args.push_back(generate_type(TREE_VALUE(t)));
             }
         }
+        // Refuse mismatched arg/param counts loudly: relying on
+        // `i < expected_args.size()` for struct-to-pointer coercion could
+        // otherwise silently misalign arguments.  Extra args are permitted
+        // only for variadic calls.
+        VERIFY(is_variadic || args.size() == expected_args.size(),
+               "call arg count does not match callee parameter count (possible varargs/member-call misalignment)",
+               args.size(), expected_args.size());
         return std::make_unique<bimple::call>(
             generate_atom(fun),
             generate_atom(lhs),
@@ -658,15 +693,17 @@ public:
         // Handle edges
         if(!bbb.statements.empty() && bbb.statements.back()->tag == bimple::statement_tag::cond) {
             // https://github.com/gcc-mirror/gcc/blob/5d2a360f0a541646abb11efdbabc33c6a04de7ee/gcc/tree-cfg.cc#L9511
-            edge e = EDGE_SUCC(bb, 0);
+            edge e = VERIFY(EDGE_SUCC(bb, 0), "conditional block has no successor edge");
+            edge e2 = VERIFY(EDGE_SUCC(bb, 1), "conditional block has no second successor edge");
+            VERIFY(e->dest && e2->dest, "conditional edge has no destination");
             if(e->flags & EDGE_TRUE_VALUE) {
-                VERIFY(EDGE_SUCC(bb, 1)->flags & EDGE_FALSE_VALUE);
-                bbb.successors = {e->dest->index, EDGE_SUCC(bb, 1)->dest->index};
+                VERIFY(e2->flags & EDGE_FALSE_VALUE, "expected false edge as second successor of conditional");
+                bbb.successors = {e->dest->index, e2->dest->index};
             } else if(e->flags & EDGE_FALSE_VALUE) {
-                VERIFY(EDGE_SUCC(bb, 1)->flags & EDGE_TRUE_VALUE);
-                bbb.successors = {EDGE_SUCC(bb, 1)->dest->index, e->dest->index};
+                VERIFY(e2->flags & EDGE_TRUE_VALUE, "expected true edge as second successor of conditional");
+                bbb.successors = {e2->dest->index, e->dest->index};
             } else {
-                VERIFY(false, "", e->flags);
+                VERIFY(false, "unexpected first edge flags on conditional block", e->flags);
             }
         } /*else if(auto cond = dynamic_cast<bimple::cond*>(bbb.statements.back().get())) {
 

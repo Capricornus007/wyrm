@@ -291,4 +291,66 @@ int c(){ return (int)1e30; }
 EOF
 reject_case fptosi-range "$TMP/r15.cpp"
 
+# 16) P2-1: packed struct layout cannot be modeled by an LLVM literal struct.
+cat > "$TMP/r16.cpp" <<'EOF'
+struct __attribute__((packed)) P { char c; int x; };
+int f(){ P p; p.c=1; p.x=2; return p.x; }
+EOF
+reject_case packed-struct "$TMP/r16.cpp"
+
+# 17) P2-1: bit-field layout cannot be modeled by an LLVM literal struct.
+cat > "$TMP/r17.cpp" <<'EOF'
+struct B { unsigned a:3; unsigned b:5; };
+int g(){ B x; x.a=1; x.b=2; return x.a+x.b; }
+EOF
+reject_case bitfield-struct "$TMP/r17.cpp"
+
+# 18) P2-2: global with initializer is read by value -> must be rejected.
+cat > "$TMP/r18.cpp" <<'EOF'
+int g = 42;
+int f(){ return g; }
+EOF
+reject_case global-init "$TMP/r18.cpp"
+
+# 19) P2-2: address-taken global with initializer would silently drop the value.
+cat > "$TMP/r19.cpp" <<'EOF'
+int g = 42;
+int f(){ return *(int*)&g; }
+EOF
+reject_case global-init-addr "$TMP/r19.cpp"
+
+# 20) P2-3: integer SSA copy must alias, not emit `or <ty> x, 0`.
+cat > "$TMP/s16.cpp" <<'EOF'
+int cpy(int a){ int b = a; return b; }
+EOF
+cat > "$TMP/d16.cpp" <<'EOF'
+#include <cstdio>
+int cpy(int);
+int main(){ printf("%d\n", cpy(7)); }
+EOF
+run_case int-copy "$TMP/s16.cpp" "$TMP/d16.cpp"
+
+# 21) P2-4: conditional edge / phi mapping (diamond CFG).
+cat > "$TMP/s17.cpp" <<'EOF'
+int sel(int a){ int r; if(a>0) r=1; else r=2; return r; }
+EOF
+cat > "$TMP/d17.cpp" <<'EOF'
+#include <cstdio>
+int sel(int);
+int main(){ printf("%d %d\n", sel(1), sel(-1)); }
+EOF
+run_case cond-phi "$TMP/s17.cpp" "$TMP/d17.cpp"
+
+# 22) P2-5: extended-precision constants must round-trip exactly (hex literal).
+cat > "$TMP/s18.cpp" <<'EOF'
+long double ld(){ return 0.1L; }
+long double ld2(){ return 1.0L; }
+EOF
+cat > "$TMP/d18.cpp" <<'EOF'
+#include <cstdio>
+long double ld(); long double ld2();
+int main(){ printf("%.20Lg %.20Lg\n", ld(), ld2()); }
+EOF
+run_case real-const-precision "$TMP/s18.cpp" "$TMP/d18.cpp"
+
 exit $fail
