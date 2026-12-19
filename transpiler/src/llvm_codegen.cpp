@@ -90,34 +90,22 @@ public:
         ASSERT(assignment->op == bimple::operators::assign);
         // handle stores
         if(auto* l_mem = bimple::downcast<bimple::mem_ref>(assignment->lhs)) {
-            auto scaled = new_temp();
             auto tmp = new_temp();
-            return join(
-                {
-                    fmt::format(
-                        "{} = udiv i64 {}, {}",
-                        scaled,
-                        // generate_type(memref->offset->type),
-                        generate_atom(l_mem->offset),
-                        assignment->lhs->type->size
-                    ),
-                    fmt::format(
-                        "{} = getelementptr inbounds {}, ptr {}, {} {}",
-                        tmp,
-                        generate_type(assignment->rhs->type),
-                        generate_atom(l_mem->base),
-                        "i64", // generate_type(l_mem->offset->type),
-                        scaled // generate_atom(l_mem->offset)
-                    ),
-                    fmt::format(
-                        "store {} {}, ptr {}",
-                        generate_type(assignment->rhs->type),
-                        generate_atom(assignment->rhs),
-                        tmp
-                    )
-                },
-                '\n'
-            );
+            std::vector<std::string> lines;
+            std::string offop = offset_operand(l_mem->offset, lines);
+            lines.push_back(fmt::format(
+                "{} = getelementptr inbounds i8, ptr {}, {}",
+                tmp, generate_atom(l_mem->base), offop
+            ));
+            lines.push_back(fmt::format(
+                "store {} {}, ptr {}",
+                generate_type(assignment->rhs->type),
+                generate_atom(assignment->rhs),
+                tmp
+            ));
+            std::string res2;
+            for(auto& l : lines) { if(!res2.empty()) res2 += '\n'; res2 += l; }
+            return res2;
         }
         auto lhs = generate_atom(assignment->lhs);
         auto rhs = generate_atom(assignment->rhs);
@@ -232,13 +220,14 @@ public:
                 if(auto* mr = bimple::downcast<bimple::mem_ref>(assignment->rhs)) {
                     std::string ptr = new_temp();
                     std::string base_ptr = generate_atom(mr->base);
-                    std::string off = generate_atom(mr->offset);
                     std::vector<std::string> lines;
-                    if(off != "0") {
+                    if(!(bimple::downcast<bimple::integer_constant>(mr->offset)
+                         && bimple::downcast<bimple::integer_constant>(mr->offset)->value == 0)) {
+                        std::string offop = offset_operand(mr->offset, lines);
                         std::string adj = new_temp();
                         lines.push_back(fmt::format(
-                            "{} = getelementptr i8, ptr {}, i64 {}",
-                            adj, base_ptr, off
+                            "{} = getelementptr inbounds i8, ptr {}, {}",
+                            adj, base_ptr, offop
                         ));
                         base_ptr = adj;
                     }
@@ -290,10 +279,11 @@ public:
                     if(auto* mr = bimple::downcast<bimple::mem_ref>(assignment->lhs)) {
                         std::vector<std::string> lines;
                         std::string base_ptr = generate_atom(mr->base);
-                        std::string off = generate_atom(mr->offset);
-                        if(off != "0") {
+                        if(!(bimple::downcast<bimple::integer_constant>(mr->offset)
+                             && bimple::downcast<bimple::integer_constant>(mr->offset)->value == 0)) {
+                            std::string offop = offset_operand(mr->offset, lines);
                             std::string adj = new_temp();
-                            lines.push_back(fmt::format("{} = getelementptr i8, ptr {}, i64 {}", adj, base_ptr, off));
+                            lines.push_back(fmt::format("{} = getelementptr inbounds i8, ptr {}, {}", adj, base_ptr, offop));
                             base_ptr = adj;
                         }
                         std::string ptr = new_temp();
@@ -328,34 +318,22 @@ public:
                     //     generate_type(assignment->lhs->type),
                     //     generate_atom(assignment->rhs)
                     // );
-                    auto scaled = new_temp();
                     auto tmp = new_temp();
-                    return join(
-                        {
-                            fmt::format(
-                                "{} = udiv i64 {}, {}",
-                                scaled,
-                                // generate_type(memref->offset->type),
-                                generate_atom(memref->offset),
-                                assignment->lhs->type->size
-                            ),
-                            fmt::format(
-                                "{} = getelementptr inbounds {}, ptr {}, {} {}",
-                                tmp,
-                                generate_type(assignment->lhs->type),
-                                generate_atom(memref->base),
-                                "i64", // generate_type(memref->offset->type),
-                                scaled // generate_atom(memref->offset)
-                            ),
-                            fmt::format(
-                                "{} = load {}, ptr {}",
-                                generate_atom(assignment->lhs),
-                                generate_type(assignment->lhs->type),
-                                tmp
-                            )
-                        },
-                        '\n'
-                    );
+                    std::vector<std::string> lines;
+                    std::string offop = offset_operand(memref->offset, lines);
+                    lines.push_back(fmt::format(
+                        "{} = getelementptr inbounds i8, ptr {}, {}",
+                        tmp, generate_atom(memref->base), offop
+                    ));
+                    lines.push_back(fmt::format(
+                        "{} = load {}, ptr {}",
+                        generate_atom(assignment->lhs),
+                        generate_type(assignment->lhs->type),
+                        tmp
+                    ));
+                    std::string res;
+                    for(auto& l : lines) { if(!res.empty()) res += '\n'; res += l; }
+                    return res;
                 }
             case bimple::operators::bit_not:
                 // llvm doesn't have a bitwise not
@@ -525,35 +503,16 @@ public:
     }
 
     std::string generate_pointer_arithmetic_assignment(const bimple::binary_assignment* assignment) {
-        // ASSERT(*assignment->rhs1->type == *assignment->rhs2->type);
-        auto tmp1 = new_temp();
-        auto tmp2 = new_temp();
+        // MLFS: GIMPLE POINTER_PLUS_EXPR offset is in BYTES. The old code did
+        // `udiv offset, sizeof(elem)` then GEP by element which silently lost
+        // the remainder (wrong address). Byte-wise GEP is exact.
+        VERIFY(assignment->op == bimple::operators::pointer_add);
         auto lhs = generate_atom(assignment->lhs);
         auto rhs1 = generate_atom(assignment->rhs1);
         auto rhs2 = generate_atom(assignment->rhs2);
-        // TODO: Don't hardcode i64
-        // TODO: Assuming rhs1 is the ptr
-        VERIFY(assignment->op == bimple::operators::pointer_add);
-        auto scaled = new_temp();
-        return join(
-            {
-                fmt::format(
-                    "{} = udiv {} {}, {}",
-                    scaled,
-                    generate_type(assignment->rhs2->type),
-                    rhs2,
-                    VERIFY(bimple::downcast<bimple::pointer>(assignment->rhs1->type))->target_type->size
-                ),
-                fmt::format(
-                    "{} = getelementptr inbounds {}, ptr {}, {} {}",
-                    lhs,
-                    generate_type(VERIFY(bimple::downcast<bimple::pointer>(assignment->rhs1->type))->target_type), //generate_type(assignment->rhs1->type),
-                    rhs1,
-                    generate_type(assignment->rhs2->type),
-                    scaled
-                )
-            },
-            '\n'
+        return fmt::format(
+            "{} = getelementptr inbounds i8, ptr {}, {} {}",
+            lhs, rhs1, generate_type(assignment->rhs2->type), rhs2
         );
     }
 
@@ -860,6 +819,21 @@ private:
         auto id = std::to_string(llvmir_id++);
         name_map.insert_or_assign(bimple_name, id);
         return fmt::format("%z{}", id);
+    }
+
+    // MLFS: mem_ref offsets can be pointer-typed zero constants; GEP needs int.
+    std::string offset_operand(const std::unique_ptr<bimple::atom>& off, std::vector<std::string>& lines) {
+        if(auto* ic = bimple::downcast<bimple::integer_constant>(off)) {
+            // MLFS: pointer-typed null constant must not be printed as `ptr 0`
+            return fmt::format("i64 {}", ic->value);
+        }
+        std::string v = generate_atom(off);
+        if(bimple::downcast<bimple::pointer>(off->type)) {
+            auto t = new_temp();
+            lines.push_back(fmt::format("{} = ptrtoint ptr {} to i64", t, v));
+            return fmt::format("i64 {}", t);
+        }
+        return fmt::format("{} {}", generate_type(off->type), v);
     }
 
     std::string new_temp() {
