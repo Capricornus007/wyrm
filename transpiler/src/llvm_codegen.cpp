@@ -62,6 +62,30 @@ public:
         }
     }
 
+    // MLFS: SysV AMD64 ABI coercion for struct-by-value parameters.
+    // clang lowers an all-integer/pointer struct of size >8 and <=16 bytes to
+    // 8-byte "chunks": each full 8-byte chunk is an i64, the trailing partial
+    // chunk is i<bits> (e.g. 12-byte struct -> i64, i32; 16-byte -> i64, i64).
+    // Returns false for structs we refuse (float fields, >16 bytes, nested
+    // aggregates) so callers keep the loud VERIFY instead of miscompiling.
+    bool struct_coerce_types(const bimple::struct_type* st, std::vector<std::string>& out) {
+        if(st->size > 16 || st->size <= 8) return false;
+        for(auto& f : st->fields) {
+            if(!bimple::downcast<bimple::integer>(f) &&
+               !bimple::downcast<bimple::boolean>(f) &&
+               !bimple::downcast<bimple::pointer>(f)) {
+                return false;
+            }
+        }
+        std::size_t remaining = st->size;
+        while(remaining > 0) {
+            std::size_t chunk = std::min<std::size_t>(remaining, 8);
+            out.push_back(fmt::format("i{}", chunk * 8));
+            remaining -= chunk;
+        }
+        return !out.empty();
+    }
+
     std::string generate_atom(const std::unique_ptr<bimple::atom>& atom) {
         if(auto* ptr = bimple::downcast<bimple::variable>(atom)) {
             return llvm_name(ptr->name);
@@ -662,17 +686,33 @@ public:
                 }
                 std::string arg_ty = generate_type(arg->type);
                 std::string arg_val = generate_atom(arg);
-                if(bimple::downcast<bimple::struct_type>(arg->type) && arg->type->size > 8) {
-                    VERIFY(false, "call arg struct >8 bytes: by-value ABI coercion not implemented (refuse instead of silent miscompile)", arg->type->size);
-                }
                 bool expect_ptr = i < ptr->expected_args.size()
                     && !!bimple::downcast<bimple::pointer>(ptr->expected_args[i].get());
-                bool is_struct = !!bimple::downcast<bimple::struct_type>(arg->type);
+                auto* st = bimple::downcast<bimple::struct_type>(arg->type);
+                bool is_struct = !!st;
                 if(expect_ptr && is_struct) {
                     auto slot = new_temp();
                     prologue.push_back(fmt::format("{} = alloca {}", slot, arg_ty));
                     prologue.push_back(fmt::format("store {} {}, ptr {}", arg_ty, arg_val, slot));
                     call_args.push_back(fmt::format("ptr noundef {}", slot));
+                } else if(is_struct && arg->type->size > 8) {
+                    // MLFS: SysV ABI coercion at the call site: materialize the
+                    // struct SSA value, then reload it as the clang-style i64
+                    // chunk(s) the callee expects in registers.
+                    std::vector<std::string> coerce_tys;
+                    if(!struct_coerce_types(st, coerce_tys)) {
+                        VERIFY(false, "call arg struct >8 bytes: unsupported field types for ABI coercion (refuse instead of silent miscompile)", arg->type->size);
+                    }
+                    auto slot = new_temp();
+                    prologue.push_back(fmt::format("{} = alloca {}", slot, arg_ty));
+                    prologue.push_back(fmt::format("store {} {}, ptr {}", arg_ty, arg_val, slot));
+                    for(std::size_t c = 0; c < coerce_tys.size(); ++c) {
+                        auto gp = new_temp();
+                        auto cv = new_temp();
+                        prologue.push_back(fmt::format("{} = getelementptr i8, ptr {}, i64 {}", gp, slot, c * 8));
+                        prologue.push_back(fmt::format("{} = load {}, ptr {}", cv, coerce_tys[c], gp));
+                        call_args.push_back(fmt::format("{} noundef {}", coerce_tys[c], cv));
+                    }
                 } else {
                     call_args.push_back(fmt::format("{} noundef {}", arg_ty, arg_val));
                 }
@@ -771,18 +811,52 @@ public:
         std::string code;
         code += fmt::format("define noundef {} @{}(", generate_type(fn.return_type), fn.identifier);
         // generate function arguments
+        std::vector<std::string> param_decls;
+        std::vector<std::string> prologue;
         for(const auto& arg : fn.args) {
             const auto& [name, type] = arg;
-            // MLFS safety gate: SysV ABI for >8-byte struct by-value differs (clang
-            // frontend coerces to i64 pairs; raw struct arg lowers to 4 regs). Until
-            // the coercion is implemented, refuse loudly instead of miscompiling.
-            if(bimple::downcast<bimple::struct_type>(type) && type->size > 8) {
-                VERIFY(false, "struct by-value param >8 bytes: ABI coercion not implemented (refuse instead of silent miscompile)", type->size);
+            if(auto* st = bimple::downcast<bimple::struct_type>(type)) {
+                if(type->size > 8) {
+                    // MLFS: SysV ABI coercion at the definition: take the struct
+                    // as clang-style i64 chunk(s) in registers, then re-materialize
+                    // the struct SSA value (alloca + store chunks + load struct) so
+                    // the existing extractvalue paths need no changes.
+                    std::vector<std::string> coerce_tys;
+                    if(!struct_coerce_types(st, coerce_tys)) {
+                        VERIFY(false, "struct by-value param >8 bytes: unsupported field types for ABI coercion (refuse instead of silent miscompile)", type->size);
+                    }
+                    std::vector<std::string> coerce_names;
+                    for(auto& ty : coerce_tys) {
+                        auto cn = new_temp();
+                        coerce_names.push_back(cn);
+                        param_decls.push_back(fmt::format("{} noundef {}", ty, cn));
+                    }
+                    auto slot = new_temp();
+                    prologue.push_back(fmt::format("{} = alloca {}", slot, generate_type(type)));
+                    for(std::size_t c = 0; c < coerce_tys.size(); ++c) {
+                        auto gp = new_temp();
+                        prologue.push_back(fmt::format("{} = getelementptr i8, ptr {}, i64 {}", gp, slot, c * 8));
+                        prologue.push_back(fmt::format("store {} {}, ptr {}", coerce_tys[c], coerce_names[c], gp));
+                    }
+                    auto structval = rebind_name(name);
+                    prologue.push_back(fmt::format("{} = load {}, ptr {}", structval, generate_type(type), slot));
+                    continue;
+                }
             }
-            code += fmt::format("{} noundef {}", generate_type(type), llvm_name(name));
-            if(&arg != &fn.args.back()) code += fmt::format(", ");
+            param_decls.push_back(fmt::format("{} noundef {}", generate_type(type), llvm_name(name)));
         }
+        code += fmt::format("{}", fmt::join(param_decls, ", "));
         code += fmt::format(") {{\n");
+        if(!prologue.empty()) {
+            // Coercion prologue lives in an implicit entry block; terminate it
+            // before the first explicit basic-block label.
+            int entry = 0;
+            for(const auto& bb : fn.basic_blocks) {
+                if(bb.index != 1) { entry = bb.index; break; }
+            }
+            for(auto& l : prologue) code += indent(l, 4, ' ') + "\n";
+            code += indent(fmt::format("br label %{}", llvm_bb(entry)), 4, ' ') + "\n";
+        }
         // function body
         // for(const auto& index : topological_sort(fn.basic_blocks)) {
         // for(const auto& index : fn.topological) {

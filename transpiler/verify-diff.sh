@@ -194,4 +194,22 @@ int main(){
 EOF
 run_case real-bool "$TMP/s10.cpp" "$TMP/d10.cpp"
 
+
+# 11) 16-byte all-integer struct by-value: SysV ABI i64-pair coercion.
+#     big(v) -> 30 exercises the callee coercion (definition takes i64 pairs);
+#     wrapper() builds a Big and calls big(v) -> 30 exercises the caller path.
+cat > "$TMP/s11.cpp" <<'EOF'
+struct Big { int a,b,c,d; };
+int big(Big v) { return v.a + v.b*2 + v.c*3 + v.d*4; }
+int wrapper() { Big v; v.a=1; v.b=2; v.c=3; v.d=4; return big(v); }
+EOF
+cat > "$TMP/d11.cpp" <<'EOF'
+#include <cstdio>
+struct Big { int a,b,c,d; };
+int big(Big);
+extern "C" int _Z7wrapperv();
+int main(){ Big v; v.a=1; v.b=2; v.c=3; v.d=4; printf("%d %d\n", big(v), _Z7wrapperv()); return 0; }
+EOF
+run_case big-struct-abi "$TMP/s11.cpp" "$TMP/d11.cpp"
+
 exit $fail
