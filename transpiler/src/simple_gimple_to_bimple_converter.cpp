@@ -104,7 +104,15 @@ public:
                     // Skip zero-width / artificial base fields only when they carry no storage.
                     for(tree f = TYPE_FIELDS(type); f != NULL_TREE; f = DECL_CHAIN(f)) {
                         if(TREE_CODE(f) == FIELD_DECL) {
-                            fields.push_back(generate_type(TREE_TYPE(f)));
+                            tree ft = TREE_TYPE(f);
+                            // MLFS: flatten nested record fields so o.i.v = flat index
+                            if(TREE_CODE(ft) == RECORD_TYPE) {
+                                auto sub = generate_type(ft);
+                                auto* st = bimple::downcast<bimple::struct_type>(sub);
+                                for(auto& sf : st->fields) fields.push_back(std::move(sf));
+                            } else {
+                                fields.push_back(generate_type(ft));
+                            }
                         }
                     }
                     return std::make_unique<bimple::struct_type>(std::move(fields), type_size(type));
@@ -380,17 +388,49 @@ public:
         return 0;
     }
 
+    // MLFS: flattened field index (nested records are flattened in generate_type)
+    std::size_t flat_field_count(tree record) {
+        std::size_t n = 0;
+        for(tree f = TYPE_FIELDS(record); f != NULL_TREE; f = DECL_CHAIN(f)) {
+            if(TREE_CODE(f) != FIELD_DECL) continue;
+            tree ft = TREE_TYPE(f);
+            n += (TREE_CODE(ft) == RECORD_TYPE) ? flat_field_count(ft) : 1;
+        }
+        return n;
+    }
+    int find_field_flat(tree record, tree fld, std::size_t base) {
+        std::size_t idx = 0;
+        for(tree f = TYPE_FIELDS(record); f != NULL_TREE; f = DECL_CHAIN(f)) {
+            if(TREE_CODE(f) != FIELD_DECL) continue;
+            tree ft = TREE_TYPE(f);
+            if(f == fld) return int(base + idx);
+            if(TREE_CODE(ft) == RECORD_TYPE) {
+                int r = find_field_flat(ft, fld, base + idx);
+                if(r >= 0) return r;
+                idx += flat_field_count(ft);
+            } else {
+                idx += 1;
+            }
+        }
+        return -1;
+    }
+    std::size_t flat_field_index(tree record, tree fld) {
+        int r = find_field_flat(record, fld, 0);
+        return r < 0 ? 0 : std::size_t(r);
+    }
+
     std::unique_ptr<bimple::unary_assignment> generate_unary_assignment(gassign* statement) {
         tree_code code = gimple_assign_rhs_code(statement);
         tree lhs = gimple_assign_lhs(statement);
         tree rhs = gimple_assign_rhs1(statement);
         // MLFS patch: s.x = v  (struct field store, value semantics)
         if(TREE_CODE(lhs) == COMPONENT_REF) {
-            tree base = TREE_OPERAND(lhs, 0);
             tree field = TREE_OPERAND(lhs, 1);
-            std::size_t cfidx = field_index(TREE_TYPE(base), field);
+            tree root = TREE_OPERAND(lhs, 0);
+            while(TREE_CODE(root) == COMPONENT_REF) root = TREE_OPERAND(root, 0);
+            std::size_t cfidx = flat_field_index(TREE_TYPE(root), field);
             return std::make_unique<bimple::unary_assignment>(
-                generate_atom(base),
+                generate_atom(root),
                 generate_atom(rhs),
                 bimple::operators::field_set,
                 cfidx
@@ -401,8 +441,14 @@ public:
         switch(code) {
             // MLFS patch: struct field access (s.x) -> extractvalue
             case COMPONENT_REF:
-                op = bimple::operators::field_ref;
-                fidx = field_index(TREE_TYPE(TREE_OPERAND(rhs, 0)), TREE_OPERAND(rhs, 1));
+                {
+                    op = bimple::operators::field_ref;
+                    tree root = TREE_OPERAND(rhs, 0);
+                    while(TREE_CODE(root) == COMPONENT_REF) root = TREE_OPERAND(root, 0);
+                    fidx = flat_field_index(TREE_TYPE(root), TREE_OPERAND(rhs, 1));
+                    // store root back via a marker: handled below
+                    rhs = root;
+                }
                 break;
             case INTEGER_CST:
             case REAL_CST:
@@ -430,7 +476,7 @@ public:
                 __builtin_unreachable();
         }
         // For COMPONENT_REF the meaningful operand is the base object, not the FIELD_DECL node.
-        tree atom_rhs = (code == COMPONENT_REF) ? TREE_OPERAND(rhs, 0) : rhs;
+        tree atom_rhs = (code == COMPONENT_REF) ? rhs : rhs;
         return std::make_unique<bimple::unary_assignment>(
             generate_atom(lhs),
             generate_atom(atom_rhs),

@@ -138,4 +138,42 @@ int main(){ D d; printf("%d %d\n", callf(&d), callg(&d)); return 0; }
 EOF
 run_case virtual-slot2 "$TMP/s6.cpp" "$TMP/d6.cpp" "-lstdc++"
 
+
+# 7) multi-field struct pointer writes
+cat > "$TMP/s7.cpp" <<'EOF'
+struct P { int a; int b; };
+int pw(P *p) { p->a = 3; p->b = 4; return p->a * 10 + p->b; }
+EOF
+cat > "$TMP/d7.cpp" <<'EOF'
+#include <cstdio>
+struct P { int a; int b; };
+int pw(P*);
+int main(){ P p; printf("%d\n", pw(&p)); return 0; }
+EOF
+run_case multi-field-ptr "$TMP/s7.cpp" "$TMP/d7.cpp"
+
+# 8) nested struct + local multi-field
+cat > "$TMP/s8.cpp" <<'EOF'
+struct In { int v; };
+struct Out { In i; int k; };
+int nf() { Out o; o.i.v = 5; o.k = 6; return o.i.v * 10 + o.k; }
+EOF
+cat > "$TMP/d8.cpp" <<'EOF'
+#include <cstdio>
+extern "C" int _Z2nfv();
+int main(){ printf("%d\n", _Z2nfv()); return 0; }
+EOF
+run_case nested-struct "$TMP/s8.cpp" "$TMP/d8.cpp"
+
+# 9) boolean logic (&&)
+cat > "$TMP/s9.cpp" <<'EOF'
+int bl(int a, int b) { return (a < b) && (b < 10); }
+EOF
+cat > "$TMP/d9.cpp" <<'EOF'
+#include <cstdio>
+int bl(int,int);
+int main(){ printf("%d %d %d\n", bl(3,5), bl(3,20), bl(9,5)); return 0; }
+EOF
+run_case bool-and "$TMP/s9.cpp" "$TMP/d9.cpp"
+
 exit $fail
