@@ -94,7 +94,7 @@ public:
             std::vector<std::string> lines;
             std::string offop = offset_operand(l_mem->offset, lines);
             lines.push_back(fmt::format(
-                "{} = getelementptr inbounds i8, ptr {}, {}",
+                "{} = getelementptr i8, ptr {}, {}",
                 tmp, generate_atom(l_mem->base), offop
             ));
             lines.push_back(fmt::format(
@@ -226,7 +226,7 @@ public:
                         std::string offop = offset_operand(mr->offset, lines);
                         std::string adj = new_temp();
                         lines.push_back(fmt::format(
-                            "{} = getelementptr inbounds i8, ptr {}, {}",
+                            "{} = getelementptr i8, ptr {}, {}",
                             adj, base_ptr, offop
                         ));
                         base_ptr = adj;
@@ -283,7 +283,7 @@ public:
                              && bimple::downcast<bimple::integer_constant>(mr->offset)->value == 0)) {
                             std::string offop = offset_operand(mr->offset, lines);
                             std::string adj = new_temp();
-                            lines.push_back(fmt::format("{} = getelementptr inbounds i8, ptr {}, {}", adj, base_ptr, offop));
+                            lines.push_back(fmt::format("{} = getelementptr i8, ptr {}, {}", adj, base_ptr, offop));
                             base_ptr = adj;
                         }
                         std::string ptr = new_temp();
@@ -322,7 +322,7 @@ public:
                     std::vector<std::string> lines;
                     std::string offop = offset_operand(memref->offset, lines);
                     lines.push_back(fmt::format(
-                        "{} = getelementptr inbounds i8, ptr {}, {}",
+                        "{} = getelementptr i8, ptr {}, {}",
                         tmp, generate_atom(memref->base), offop
                     ));
                     lines.push_back(fmt::format(
@@ -511,7 +511,7 @@ public:
         auto rhs1 = generate_atom(assignment->rhs1);
         auto rhs2 = generate_atom(assignment->rhs2);
         return fmt::format(
-            "{} = getelementptr inbounds i8, ptr {}, {} {}",
+            "{} = getelementptr i8, ptr {}, {} {}",
             lhs, rhs1, generate_type(assignment->rhs2->type), rhs2
         );
     }
