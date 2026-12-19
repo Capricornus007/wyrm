@@ -662,6 +662,9 @@ public:
                 }
                 std::string arg_ty = generate_type(arg->type);
                 std::string arg_val = generate_atom(arg);
+                if(bimple::downcast<bimple::struct_type>(arg->type) && arg->type->size > 8) {
+                    VERIFY(false, "call arg struct >8 bytes: by-value ABI coercion not implemented (refuse instead of silent miscompile)", arg->type->size);
+                }
                 bool expect_ptr = i < ptr->expected_args.size()
                     && !!bimple::downcast<bimple::pointer>(ptr->expected_args[i].get());
                 bool is_struct = !!bimple::downcast<bimple::struct_type>(arg->type);
@@ -770,6 +773,12 @@ public:
         // generate function arguments
         for(const auto& arg : fn.args) {
             const auto& [name, type] = arg;
+            // MLFS safety gate: SysV ABI for >8-byte struct by-value differs (clang
+            // frontend coerces to i64 pairs; raw struct arg lowers to 4 regs). Until
+            // the coercion is implemented, refuse loudly instead of miscompiling.
+            if(bimple::downcast<bimple::struct_type>(type) && type->size > 8) {
+                VERIFY(false, "struct by-value param >8 bytes: ABI coercion not implemented (refuse instead of silent miscompile)", type->size);
+            }
             code += fmt::format("{} noundef {}", generate_type(type), llvm_name(name));
             if(&arg != &fn.args.back()) code += fmt::format(", ");
         }

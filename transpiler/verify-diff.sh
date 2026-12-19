@@ -176,4 +176,22 @@ int main(){ printf("%d %d %d\n", bl(3,5), bl(3,20), bl(9,5)); return 0; }
 EOF
 run_case bool-and "$TMP/s9.cpp" "$TMP/d9.cpp"
 
+
+# 10) real precision/compare + bool (i1)
+cat > "$TMP/s10.cpp" <<'EOF'
+double d3(double a) { return a / 3.0; }
+int dcmp(double a, double b) { return a < b; }
+int fcmp(float a, float b) { return a == b; }
+int btest(int a) { bool x = a > 0; bool y = !x; return y ? 1 : 0; }
+EOF
+cat > "$TMP/d10.cpp" <<'EOF'
+#include <cstdio>
+double d3(double); int dcmp(double,double); int fcmp(float,float); int btest(int);
+int main(){
+  printf("%.17g %d %d %d %d\n", d3(1.0), dcmp(1.0,2.0), dcmp(2.0,1.0), fcmp(0.5f,0.5f), btest(-3));
+  return 0;
+}
+EOF
+run_case real-bool "$TMP/s10.cpp" "$TMP/d10.cpp"
+
 exit $fail
