@@ -71,4 +71,71 @@ int main(){ D d; printf("%d\n", g(&d)); return 0; }
 EOF
 run_case virtual-call "$TMP/s3.cpp" "$TMP/d3.cpp" "-lstdc++"
 
+
+# 4) arithmetic / shifts / div / compare / conversions
+cat > "$TMP/s4.cpp" <<'EOF'
+int add(int a, int b) { return a + b; }
+unsigned uadd(unsigned a, unsigned b) { return a + b; }
+int smul(int a, int b) { return a * b; }
+int sdiv(int a, int b) { return a / b; }
+unsigned udiv(unsigned a, unsigned b) { return a / b; }
+int smod(int a, int b) { return a % b; }
+int shl(int a, int b) { return a << b; }
+int sar(int a, int b) { return a >> b; }
+unsigned lsr(unsigned a, unsigned b) { return a >> b; }
+int cmp_lt(int a, int b) { return a < b; }
+unsigned ucmp_lt(unsigned a, unsigned b) { return a < b; }
+double i2d(int a) { return (double)a; }
+int d2i(double a) { return (int)a; }
+long sextw(int a) { return (long)a; }
+EOF
+cat > "$TMP/d4.cpp" <<'EOF'
+#include <cstdio>
+int add(int,int); unsigned uadd(unsigned,unsigned); int smul(int,int);
+int sdiv(int,int); unsigned udiv(unsigned,unsigned); int smod(int,int);
+int shl(int,int); int sar(int,int); unsigned lsr(unsigned,unsigned);
+int cmp_lt(int,int); unsigned ucmp_lt(unsigned,unsigned);
+double i2d(int); int d2i(double); long sextw(int);
+int main(){
+  printf("%d %u %d %d %u %d %d %d %u %d %u %.1f %d %ld\n",
+    add(3,4), uadd(4294967295u,2), smul(-3,7), sdiv(-7,2), udiv(7,2), smod(-7,2),
+    shl(1,5), sar(-8,1), lsr(2147483648u,1), cmp_lt(-1,1), ucmp_lt(4294967295u,1),
+    i2d(-5), d2i(-3.7), sextw(-9));
+  return 0;
+}
+EOF
+run_case arith "$TMP/s4.cpp" "$TMP/d4.cpp"
+
+
+# 5) floating point + loop/phi
+cat > "$TMP/s5.cpp" <<'EOF'
+double dcalc(double a) { return a * 1.5 + 0.25; }
+float fcalc(float a) { return a / 2.0f; }
+int sum(int n) { int s = 0; for(int i = 0; i < n; i++) s += i; return s; }
+EOF
+cat > "$TMP/d5.cpp" <<'EOF'
+#include <cstdio>
+double dcalc(double); float fcalc(float); int sum(int);
+int main(){ printf("%.3f %.3f %d\n", dcalc(2.0), fcalc(5.0f), sum(10)); return 0; }
+EOF
+run_case float-loop "$TMP/s5.cpp" "$TMP/d5.cpp"
+
+
+# 6) virtual dispatch: second vfunc (vtable slot != 0)
+cat > "$TMP/s6.cpp" <<'EOF'
+struct B { virtual int f() { return 1; } virtual int g() { return 10; } };
+struct D : B { int f() { return 2; } int g() { return 20; } };
+int callf(B *b) { return b->f(); }
+int callg(B *b) { return b->g(); }
+EOF
+cat > "$TMP/d6.cpp" <<'EOF'
+#include <cstdio>
+struct B { virtual int f(); virtual int g(); };
+int B::f(){ return 1; } int B::g(){ return 10; }
+int callf(B*); int callg(B*);
+struct D : B { int f() override { return 2; } int g() override { return 20; } };
+int main(){ D d; printf("%d %d\n", callf(&d), callg(&d)); return 0; }
+EOF
+run_case virtual-slot2 "$TMP/s6.cpp" "$TMP/d6.cpp" "-lstdc++"
+
 exit $fail
