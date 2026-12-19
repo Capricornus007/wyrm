@@ -1,6 +1,7 @@
 #ifndef BIMPLE_H
 #define BIMPLE_H
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -337,9 +338,11 @@ namespace bimple {
     };
 
     struct integer_constant : public atom {
-        int value;
+        // MLFS: must hold the full 64-bit value from TREE_INT_CST_LOW; a 32-bit
+        // int silently truncated large `long`/mask constants (e.g. 2^32 -> 0).
+        std::int64_t value;
         integer_constant() : atom(struct_tag(), nullptr) {}
-        integer_constant(int value, std::unique_ptr<bimple::type>&& type) :
+        integer_constant(std::int64_t value, std::unique_ptr<bimple::type>&& type) :
             atom(struct_tag(), std::move(type)),
             value(value) {}
 

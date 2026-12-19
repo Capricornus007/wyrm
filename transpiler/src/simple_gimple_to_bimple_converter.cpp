@@ -227,10 +227,22 @@ public:
                     generate_type(TREE_TYPE(node))
                 );
             case INTEGER_CST:
-                return std::make_unique<bimple::integer_constant>(
-                    TREE_INT_CST_LOW(node),
-                    generate_type(TREE_TYPE(node))
-                );
+                {
+                    // MLFS: TREE_INT_CST_LOW is a 64-bit unsigned HOST_WIDE_INT
+                    // holding the full bit pattern. Storing it in a 32-bit int
+                    // truncated large constants silently (e.g. 2^32 -> 0).
+                    // Refuse constants wider than 64 bits loudly.
+                    auto low = TREE_INT_CST_LOW(node);
+                    for(unsigned i = 1; i < TREE_INT_CST_NUNITS(node); ++i) {
+                        auto unit = TREE_INT_CST_ELT(node, i);
+                        VERIFY(unit == 0 || unit == ~static_cast<unsigned HOST_WIDE_INT>(0),
+                               "integer constant wider than 64 bits not supported");
+                    }
+                    return std::make_unique<bimple::integer_constant>(
+                        static_cast<std::int64_t>(low),
+                        generate_type(TREE_TYPE(node))
+                    );
+                }
             case REAL_CST:
                 return std::make_unique<bimple::real_constant>(
                     stringify_real_cst(node),
@@ -454,6 +466,9 @@ public:
             case REAL_CST:
             case NOP_EXPR:
             case SSA_NAME:
+            // MLFS: GCC emits `D.xxxx = s` (VAR_DECL rhs) for struct SSA copies,
+            // e.g. the copy into the return slot. Treat as a plain SSA copy.
+            case VAR_DECL:
             case FLOAT_EXPR: // used for int -> real
             case FIX_TRUNC_EXPR: // used for real -> int
                 op = bimple::operators::assign;
@@ -487,8 +502,13 @@ public:
 
     std::unique_ptr<bimple::assignment> generate_assignment(gassign* statement) {
         tree_code code = gimple_assign_rhs_code(statement);
-        // MLFS patch: skip GCC artificial CONSTRUCTOR assignments (__CLOBBER(eos))
+        // MLFS patch: skip only GCC artificial CONSTRUCTOR clobbers; refuse
+        // any real CONSTRUCTOR initializer loudly instead of silently dropping
+        // its values (P1-1).
         if(code == CONSTRUCTOR) {
+            tree ctor = gimple_assign_rhs1(statement);
+            VERIFY(TREE_CLOBBER_P(ctor),
+                   "non-clobber CONSTRUCTOR initializer not supported (would be silently dropped)");
             return nullptr;
         }
         switch(get_gimple_rhs_class(code)) {

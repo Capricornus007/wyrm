@@ -30,6 +30,21 @@ run_case() { # $1=name  $2=src.cpp  $3=driver.cpp  $4=extra link flags
   ) || fail=1
 }
 
+# reject_case: the transpiler must refuse loudly (VERIFY), not silently emit IR.
+reject_case() { # $1=name  $2=src.cpp
+  local name=$1 src=$2
+  local d="$TMP/$name"; mkdir -p "$d"; cp "$src" "$d/t.cpp"
+  ( cd "$d" || exit 1
+    rm -f x.ll
+    if "$GCC" -O0 -fplugin="$PLUGIN" -c t.cpp -o /dev/null >/dev/null 2>err.txt; then
+      echo "$name: SHOULD REJECT but transpiled"; exit 1
+    fi
+    [ -s x.ll ] && { echo "$name: SHOULD REJECT but emitted x.ll"; exit 1; }
+    grep -qi "verification failed" err.txt || { echo "$name: rejected but not by VERIFY"; exit 1; }
+    echo "$name: PASS (hard VERIFY reject)"
+  ) || fail=1
+}
+
 # 1) struct value read: f(S s)->s.x
 cat > "$TMP/s1.cpp" <<'EOF'
 struct S { int x; };
@@ -211,5 +226,69 @@ extern "C" int _Z7wrapperv();
 int main(){ Big v; v.a=1; v.b=2; v.c=3; v.d=4; printf("%d %d\n", big(v), _Z7wrapperv()); return 0; }
 EOF
 run_case big-struct-abi "$TMP/s11.cpp" "$TMP/d11.cpp"
+
+
+# 12) P0-1: 64-bit integer constants must not be truncated to 32-bit int
+cat > "$TMP/s12.cpp" <<'EOF'
+long big(){ return 4294967296L; }
+unsigned long um(){ return 0x100000000UL; }
+long neg(){ return -4294967297L; }
+EOF
+cat > "$TMP/d12.cpp" <<'EOF'
+#include <cstdio>
+long big(); unsigned long um(); long neg();
+int main(){ printf("%ld %lu %ld\n", big(), um(), neg()); }
+EOF
+run_case int64-const "$TMP/s12.cpp" "$TMP/d12.cpp"
+
+# 13) P0-2: >8-byte struct-by-value return (SysV eightbyte aggregate)
+cat > "$TMP/s13.cpp" <<'EOF'
+struct S { int a,b,c; };
+S mk(){ S s; s.a=1; s.b=2; s.c=3; return s; }
+EOF
+cat > "$TMP/d13.cpp" <<'EOF'
+#include <cstdio>
+struct S { int a,b,c; };
+S mk();
+int main(){ S s=mk(); printf("%d %d %d\n", s.a,s.b,s.c); }
+EOF
+run_case struct-return "$TMP/s13.cpp" "$TMP/d13.cpp"
+
+# 14) P1-1: structured initializer (CONSTRUCTOR) values must not be dropped
+cat > "$TMP/s14.cpp" <<'EOF'
+struct P { int a,b; };
+int f(){ struct P p = {5,7}; return p.a*10+p.b; }
+EOF
+cat > "$TMP/d14.cpp" <<'EOF'
+#include <cstdio>
+extern "C" int _Z1fv();
+int main(){ printf("%d\n", _Z1fv()); }
+EOF
+run_case struct-init "$TMP/s14.cpp" "$TMP/d14.cpp"
+
+# 15) P1-2: signed overflow must wrap (no `nsw` poison through noundef)
+cat > "$TMP/s15.cpp" <<'EOF'
+int wrap(int a){ return a + 1; }
+int negmin(int a){ return -a; }
+EOF
+cat > "$TMP/d15.cpp" <<'EOF'
+#include <cstdio>
+int wrap(int); int negmin(int);
+int main(){ printf("%d %d\n", wrap(2147483647), negmin(-2147483648)); }
+EOF
+run_case signed-wrap "$TMP/s15.cpp" "$TMP/d15.cpp"
+
+# UB paths must be rejected loudly, never compiled into poison.
+# NOTE: GCC -O0 constant-folds `a << 32` to `a` before the plugin sees it, so
+# the P1-3 shift-count VERIFY guard cannot be exercised from C source here;
+# it remains in llvm_codegen.cpp as defense in depth.
+cat > "$TMP/r14.cpp" <<'EOF'
+int d(int a){ return a / 0; }
+EOF
+reject_case div-by-zero "$TMP/r14.cpp"
+cat > "$TMP/r15.cpp" <<'EOF'
+int c(){ return (int)1e30; }
+EOF
+reject_case fptosi-range "$TMP/r15.cpp"
 
 exit $fail

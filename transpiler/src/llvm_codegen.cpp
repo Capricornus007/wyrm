@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <iostream>
 #include <memory>
 #include <new>
@@ -84,6 +87,30 @@ public:
             remaining -= chunk;
         }
         return !out.empty();
+    }
+
+    // LLVM literal struct type holding the coerce chunks (e.g. "{i64, i32}").
+    // Empty string means the struct is not coerce-able (caller must VERIFY).
+    std::string struct_coerce_llvm_type(const bimple::struct_type* st) {
+        std::vector<std::string> tys;
+        if(!struct_coerce_types(st, tys)) return "";
+        return fmt::format("{{{}}}", fmt::join(tys, ", "));
+    }
+
+    // MLFS: refuse constant fptosi/fptoui that overflow the destination integer
+    // type. LLVM would produce poison which, combined with `noundef`, is UB.
+    void verify_real_int_range(const bimple::real_constant* rc, const bimple::integer* it) {
+        if(!it) return;
+        unsigned bits = it->bits;
+        if(bits == 0 || bits >= 64) return; // >32-bit range needs wider parsing
+        const std::string& s = rc->value;
+        char* end = nullptr;
+        double d = std::strtod(s.c_str(), &end);
+        if(end == s.c_str() || std::isnan(d)) return; // unparseable: skip
+        double lo = it->is_unsigned ? 0.0 : -std::pow(2.0, static_cast<int>(bits - 1));
+        double hi = it->is_unsigned ? std::pow(2.0, static_cast<int>(bits)) - 1.0
+                                    : std::pow(2.0, static_cast<int>(bits - 1)) - 1.0;
+        VERIFY(d >= lo && d <= hi, "fptosi/fptoui constant out of range", d, bits);
     }
 
     std::string generate_atom(const std::unique_ptr<bimple::atom>& atom) {
@@ -221,6 +248,11 @@ public:
         }
         // handle real -> integer
         if(l_int && r_real) {
+            // MLFS: refuse out-of-range constant conversions loudly; LLVM
+            // fptosi/fptoui produce poison on overflow which taints `noundef`.
+            if(auto* rc = bimple::downcast<bimple::real_constant>(assignment->rhs)) {
+                verify_real_int_range(rc, l_int);
+            }
             return fmt::format(
                 "{} = fpto{}i {} {} to {}",
                 lhs,
@@ -229,6 +261,19 @@ public:
                 rhs,
                 generate_type(assignment->lhs->type)
             );
+        }
+        // MLFS: struct-by-value SSA copy (`D.xxxx = s` for the return slot).
+        // LLVM has no struct-copy instruction; alias the lhs bimple name to the
+        // rhs SSA value. Both names were registered by generate_atom above.
+        auto* l_st = bimple::downcast<bimple::struct_type>(assignment->lhs->type);
+        auto* r_st = bimple::downcast<bimple::struct_type>(assignment->rhs->type);
+        if(l_st && r_st) {
+            auto* lv = bimple::downcast<bimple::variable>(assignment->lhs);
+            auto* rv = bimple::downcast<bimple::variable>(assignment->rhs);
+            VERIFY(lv && rv && name_map.contains(rv->name),
+                   "struct SSA copy with unsupported operand");
+            name_map[lv->name] = name_map[rv->name];
+            return ""; // alias only; blank line is ignored by the IR parser
         }
         VERIFY(false, "Unhandled types for basic assign", *assignment->lhs->type, *assignment->rhs->type);
         __builtin_unreachable();
@@ -397,8 +442,12 @@ public:
         }
     }
 
+    // MLFS: never emit `nsw`. Signed overflow is UB in C but LLVM `nsw` marks the
+    // result poison, which combined with `noundef` can be optimized into wrong
+    // code. GCC -O0 wraps; keep wrap semantics for correctness.
     const char* nsw(const std::unique_ptr<bimple::type>& type) {
-        return VERIFY(bimple::downcast<bimple::integer>(type))->is_unsigned ? "" : " nsw";
+        VERIFY(bimple::downcast<bimple::integer>(type));
+        return "";
     }
 
     std::string generate_llvm_op(bimple::operators op, const std::unique_ptr<bimple::type>& type) {
@@ -450,6 +499,36 @@ public:
 
     std::string generate_arithmetic_assignment(const bimple::binary_assignment* assignment) {
         ASSERT(*assignment->rhs1->type == *assignment->rhs2->type);
+        // MLFS: refuse UB-inducing constant operands loudly. LLVM emits poison
+        // for out-of-range shifts / div-by-zero / INT_MIN/-1, which then taints
+        // the `noundef` function boundary.
+        auto* ic = bimple::downcast<bimple::integer_constant>(assignment->rhs2);
+        auto* it = bimple::downcast<bimple::integer>(assignment->rhs1->type);
+        if(ic && it) {
+            std::int64_t v = ic->value;
+            switch(assignment->op) {
+                case bimple::operators::lshift:
+                case bimple::operators::rshift:
+                    VERIFY(v >= 0 && v < static_cast<std::int64_t>(it->bits),
+                           "shift count out of range", v, it->bits);
+                    break;
+                case bimple::operators::trunc_div:
+                case bimple::operators::trunc_mod:
+                    VERIFY(v != 0, "division by zero");
+                    if(!it->is_unsigned && v == -1) {
+                        auto* lhs_ic = bimple::downcast<bimple::integer_constant>(assignment->rhs1);
+                        if(lhs_ic) {
+                            std::int64_t minv = (it->bits == 64)
+                                ? std::numeric_limits<std::int64_t>::min()
+                                : (it->bits == 32 ? std::numeric_limits<std::int32_t>::min() : 0);
+                            VERIFY(lhs_ic->value != minv, "signed division overflow (INT_MIN / -1)");
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
         // simple arithmetic (add, mul, div, ...)
         auto lhs = generate_atom(assignment->lhs);
         auto rhs1 = generate_atom(assignment->rhs1);
@@ -652,6 +731,28 @@ public:
             return generate_cond(ptr);
         } else if(auto* ptr = bimple::downcast<bimple::function_return>(statement)) {
             if(ptr->value) {
+                // MLFS: coerce >8-byte struct returns to the clang-style
+                // eightbyte aggregate (e.g. {i64, i32} for a 12-byte struct),
+                // so the SysV RAX:RDX return convention matches the caller.
+                if(auto* st = bimple::downcast<bimple::struct_type>(ptr->value->type)) {
+                    if(st->size > 8) {
+                        auto coerce_ty = struct_coerce_llvm_type(st);
+                        VERIFY(!coerce_ty.empty(),
+                               "struct return >8 bytes: unsupported field types for ABI coercion", st->size);
+                        auto slot = new_temp();
+                        auto cv = new_temp();
+                        auto val = llvm_name(ptr->value->name);
+                        return join(
+                            {
+                                fmt::format("{} = alloca {}", slot, generate_type(ptr->value->type)),
+                                fmt::format("store {} {}, ptr {}", generate_type(ptr->value->type), val, slot),
+                                fmt::format("{} = load {}, ptr {}", cv, coerce_ty, slot),
+                                fmt::format("ret {} {}", coerce_ty, cv)
+                            },
+                            '\n'
+                        );
+                    }
+                }
                 return fmt::format(
                     "ret {} {}",
                     generate_type(ptr->value->type),
@@ -717,14 +818,34 @@ public:
                     call_args.push_back(fmt::format("{} noundef {}", arg_ty, arg_val));
                 }
             }
+            // MLFS: coerce a >8-byte struct return from the clang-style
+            // eightbyte aggregate back into the struct SSA value the rest of
+            // the function expects (extractvalue / field_set).
+            auto* ret_st = bimple::downcast<bimple::struct_type>(fnty->return_type);
+            bool coerce_ret = ret_st && fnty->return_type->size > 8;
+            std::string coerce_ret_ty;
+            if(coerce_ret) {
+                coerce_ret_ty = struct_coerce_llvm_type(ret_st);
+                VERIFY(!coerce_ret_ty.empty(),
+                       "struct return >8 bytes: unsupported field types for ABI coercion", ret_st->size);
+            }
+            std::string call_result = coerce_ret ? new_temp() : generate_atom(ptr->lhs);
             std::string call_line = fmt::format(
                 "{} = call noundef {} {}({})",
-                generate_atom(ptr->lhs),
-                generate_type(fnty->return_type),
+                call_result,
+                coerce_ret ? coerce_ret_ty : generate_type(fnty->return_type),
                 generate_atom(ptr->fn),
                 fmt::format("{}", fmt::join(call_args, ", "))
             );
             prologue.push_back(call_line);
+            if(coerce_ret) {
+                auto* lv = VERIFY(bimple::downcast<bimple::variable>(ptr->lhs));
+                auto slot = new_temp();
+                prologue.push_back(fmt::format("{} = alloca {}", slot, generate_type(fnty->return_type)));
+                prologue.push_back(fmt::format("store {} {}, ptr {}", coerce_ret_ty, call_result, slot));
+                auto structval = rebind_name(lv->name);
+                prologue.push_back(fmt::format("{} = load {}, ptr {}", structval, generate_type(fnty->return_type), slot));
+            }
             {
                 std::string result;
                 for(std::size_t i = 0; i < prologue.size(); ++i) {
@@ -809,7 +930,16 @@ public:
     std::string generate(const bimple::function& fn) {
         new_global_decls.clear();
         std::string code;
-        code += fmt::format("define noundef {} @{}(", generate_type(fn.return_type), fn.identifier);
+        std::string ret_ty = generate_type(fn.return_type);
+        if(auto* st = bimple::downcast<bimple::struct_type>(fn.return_type)) {
+            if(st->size > 8) {
+                auto coerce_ty = struct_coerce_llvm_type(st);
+                VERIFY(!coerce_ty.empty(),
+                       "struct return >8 bytes: unsupported field types for ABI coercion", st->size);
+                ret_ty = coerce_ty;
+            }
+        }
+        code += fmt::format("define noundef {} @{}(", ret_ty, fn.identifier);
         // generate function arguments
         std::vector<std::string> param_decls;
         std::vector<std::string> prologue;
