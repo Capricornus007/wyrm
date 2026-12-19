@@ -243,6 +243,17 @@ public:
                     tree op = TREE_OPERAND(node, 0);
                     // MLFS patch: &PARAM_DECL -> variable atom (LLVM %name), not global @name.
                     // This fixes member calls like S::f(&s) where s is a parameter.
+                    // MLFS patch: address of a file-scope global (e.g. vtable _ZTV1B)
+                    // is a real symbol, not an SSA variable.
+                    if(TREE_CODE(op) == VAR_DECL
+                       && (TREE_STATIC(op) || DECL_EXTERNAL(op))
+                       && !(DECL_CONTEXT(op) && TREE_CODE(DECL_CONTEXT(op)) == FUNCTION_DECL)) {
+                        return std::make_unique<bimple::addr_expr>(
+                            get_referenced_value(op),
+                            generate_type(TREE_TYPE(node)),
+                            true
+                        );
+                    }
                     if(TREE_CODE(op) == PARM_DECL || TREE_CODE(op) == VAR_DECL) {
                         // MLFS patch: address of a struct-typed local/param is an
                         // alloca+store materialization, not a plain SSA register.

@@ -294,10 +294,11 @@ namespace bimple {
 
     struct addr_expr : public atom {
         std::string name;
+        bool is_data = false; // MLFS patch: true for data globals (e.g. _ZTV vtables)
         addr_expr() : atom(struct_tag(), nullptr) {}
-        addr_expr(std::string&& name, std::unique_ptr<bimple::type>&& type) :
+        addr_expr(std::string&& name, std::unique_ptr<bimple::type>&& type, bool data = false) :
             atom(struct_tag(), std::move(type)),
-            name(name) {}
+            name(name), is_data(data) {}
         std::string to_string(bool types = false) const {
             if(types) {
                 return fmt::format("@{} [{}]", name, type->to_string());

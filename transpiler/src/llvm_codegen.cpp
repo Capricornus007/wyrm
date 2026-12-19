@@ -28,6 +28,7 @@ class llvm_codegen::impl {
     std::unordered_map<std::string, std::string> name_map;
     // temporaries used for conditional results
     std::unordered_map<const bimple::cond*, std::string> cond_temps;
+    std::vector<std::string> new_global_decls;
     unsigned llvmir_id = 0;
 public:
     std::string generate_type(const std::unique_ptr<bimple::type>& type) {
@@ -65,6 +66,12 @@ public:
         if(auto* ptr = bimple::downcast<bimple::variable>(atom)) {
             return llvm_name(ptr->name);
         } else if(auto* ptr = bimple::downcast<bimple::addr_expr>(atom)) {
+            if(ptr->is_data) {
+                static std::unordered_set<std::string> emitted_globals;
+                if(emitted_globals.insert(ptr->name).second) {
+                    new_global_decls.push_back(ptr->name);
+                }
+            }
             return fmt::format("@{}", ptr->name);
         } else if(auto* ptr = bimple::downcast<bimple::integer_constant>(atom)) {
             return std::to_string(ptr->value);
@@ -798,6 +805,7 @@ public:
     // }
 
     std::string generate(const bimple::function& fn) {
+        new_global_decls.clear();
         std::string code;
         code += fmt::format("define noundef {} @{}(", generate_type(fn.return_type), fn.identifier);
         // generate function arguments
@@ -824,6 +832,13 @@ public:
             code += indent(generate_terminator(bb), 4, ' ') + "\n";
         }
         code += fmt::format("}}\n");
+        if(!new_global_decls.empty()) {
+            std::string decls;
+            for(auto& n : new_global_decls) {
+                decls += fmt::format("@{} = external global i8\n", n);
+            }
+            code = decls + code;
+        }
         return code;
     }
 private:
