@@ -219,8 +219,41 @@ public:
         switch(assignment->op) {
             case bimple::operators::assign:
                 return generate_basic_assign(assignment);
-            // MLFS patch: struct field access -> extractvalue
+            // MLFS patch: struct field access -> extractvalue (by value) or
+            // gep+load when the base is a pointer deref (this->x / p->x).
             case bimple::operators::field_ref:
+                if(auto* mr = bimple::downcast<bimple::mem_ref>(assignment->rhs)) {
+                    std::string ptr = new_temp();
+                    std::string base_ptr = generate_atom(mr->base);
+                    std::string off = generate_atom(mr->offset);
+                    std::vector<std::string> lines;
+                    if(off != "0") {
+                        std::string adj = new_temp();
+                        lines.push_back(fmt::format(
+                            "{} = getelementptr i8, ptr {}, i64 {}",
+                            adj, base_ptr, off
+                        ));
+                        base_ptr = adj;
+                    }
+                    lines.push_back(fmt::format(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                        ptr, generate_type(mr->type), base_ptr, assignment->field_index
+                    ));
+                    lines.push_back(fmt::format(
+                        "{} = load {}, ptr {}",
+                        generate_atom(assignment->lhs),
+                        generate_type(assignment->lhs->type),
+                        ptr
+                    ));
+                    {
+                        std::string res;
+                        for(auto& l : lines) {
+                            if(!res.empty()) res += '\n';
+                            res += l;
+                        }
+                        return res;
+                    }
+                }
                 return fmt::format(
                     "{} = extractvalue {} {}, {}",
                     generate_atom(assignment->lhs),
@@ -228,6 +261,57 @@ public:
                     generate_atom(assignment->rhs),
                     assignment->field_index
                 );
+            // MLFS patch: zero-init local struct SSA value
+            case bimple::operators::zero_init:
+                {
+                    auto* var = VERIFY(bimple::downcast<bimple::variable>(assignment->lhs));
+                    auto* st = VERIFY(bimple::downcast<bimple::struct_type>(var->type));
+                    std::string res;
+                    std::string cur = "zeroinitializer";
+                    for(std::size_t i = 0; i < st->fields.size(); ++i) {
+                        std::string nm = (i + 1 == st->fields.size()) ? rebind_name(var->name) : new_temp();
+                        if(!res.empty()) res += '\n';
+                        res += fmt::format("{} = insertvalue {} {}, {} zeroinitializer, {}",
+                            nm, generate_type(var->type), cur, generate_type(st->fields[i]), i);
+                        cur = nm;
+                    }
+                    return res;
+                }
+            // MLFS patch: struct field store from GIMPLE COMPONENT_REF lhs
+            case bimple::operators::field_set:
+                {
+                    if(auto* mr = bimple::downcast<bimple::mem_ref>(assignment->lhs)) {
+                        std::vector<std::string> lines;
+                        std::string base_ptr = generate_atom(mr->base);
+                        std::string off = generate_atom(mr->offset);
+                        if(off != "0") {
+                            std::string adj = new_temp();
+                            lines.push_back(fmt::format("{} = getelementptr i8, ptr {}, i64 {}", adj, base_ptr, off));
+                            base_ptr = adj;
+                        }
+                        std::string ptr = new_temp();
+                        lines.push_back(fmt::format(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                            ptr, generate_type(mr->type), base_ptr, assignment->field_index));
+                        lines.push_back(fmt::format(
+                            "store {} {}, ptr {}",
+                            generate_type(assignment->rhs->type), generate_atom(assignment->rhs), ptr));
+                        std::string res;
+                        for(auto& l : lines) { if(!res.empty()) res += '\n'; res += l; }
+                        return res;
+                    }
+                    if(auto* var = bimple::downcast<bimple::variable>(assignment->lhs)) {
+                        std::string oldv = generate_atom(assignment->lhs);
+                        std::string newv = rebind_name(var->name);
+                        return fmt::format(
+                            "{} = insertvalue {} {}, {} {}, {}",
+                            newv, generate_type(var->type), oldv,
+                            generate_type(assignment->rhs->type), generate_atom(assignment->rhs),
+                            assignment->field_index);
+                    }
+                    VERIFY(false, "Unhandled field_set lhs", assignment->lhs->tag);
+                    __builtin_unreachable();
+                }
             case bimple::operators::mem_ref:
                 {
                     auto* memref = VERIFY(bimple::downcast<bimple::mem_ref>(assignment->rhs));
@@ -600,6 +684,16 @@ public:
             std::vector<std::string> call_args;
             for(std::size_t i = 0; i < ptr->args.size(); ++i) {
                 const auto& arg = ptr->args[i];
+                // MLFS patch: &local_struct -> alloca + store the SSA struct value
+                if(auto* la = bimple::downcast<bimple::local_addr>(arg)) {
+                    auto* pty = VERIFY(bimple::downcast<bimple::pointer>(la->type));
+                    std::string pointee = generate_type(pty->target_type);
+                    auto slot = new_temp();
+                    prologue.push_back(fmt::format("{} = alloca {}", slot, pointee));
+                    prologue.push_back(fmt::format("store {} {}, ptr {}", pointee, llvm_name(la->name), slot));
+                    call_args.push_back(fmt::format("ptr noundef {}", slot));
+                    continue;
+                }
                 std::string arg_ty = generate_type(arg->type);
                 std::string arg_val = generate_atom(arg);
                 bool expect_ptr = i < ptr->expected_args.size()
@@ -745,6 +839,12 @@ private:
     // Note: No %
     std::string llvm_bb(int bb_index) {
         return fmt::format("bb{}", bb_index);
+    }
+
+    std::string rebind_name(const std::string& bimple_name) {
+        auto id = std::to_string(llvmir_id++);
+        name_map.insert_or_assign(bimple_name, id);
+        return fmt::format("%z{}", id);
     }
 
     std::string new_temp() {

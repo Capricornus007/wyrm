@@ -238,6 +238,7 @@ namespace bimple {
     enum class atom_tag {
         variable,
         addr_expr,
+        local_addr,
         mem_ref,
         integer_constant,
         real_constant
@@ -267,6 +268,27 @@ namespace bimple {
         }
         static constexpr atom_tag struct_tag() {
             return atom_tag::variable;
+        }
+    };
+
+
+    // MLFS patch: address of a local struct SSA value (materialize with
+    // alloca+store where a pointer is needed, e.g. passing &s to a method).
+    struct local_addr : public atom {
+        std::string name;
+        local_addr() : atom(struct_tag(), nullptr) {}
+        local_addr(std::string&& name, std::unique_ptr<bimple::type>&& type) :
+            atom(struct_tag(), std::move(type)),
+            name(name) {}
+        std::string to_string(bool types = false) const {
+            if(types) {
+                return fmt::format("&{} [{}]", name, type->to_string());
+            } else {
+                return "&" + name;
+            }
+        }
+        static constexpr atom_tag struct_tag() {
+            return atom_tag::local_addr;
         }
     };
 
@@ -417,6 +439,8 @@ namespace bimple {
         bit_not,
         neg,
         field_ref, // MLFS patch: COMPONENT_REF (struct field access -> extractvalue)
+        field_set, // MLFS patch: store into struct field (value semantics, insertvalue)
+        zero_init, // MLFS patch: zero-initialize a local struct SSA value
     };
 
     inline std::string to_string(operators op) {
@@ -470,6 +494,10 @@ namespace bimple {
                 return "-";
             case field_ref:
                 return "[field_ref]";
+            case field_set:
+                return "[field_set]";
+            case zero_init:
+                return "[zero_init]";
             default:
                 VERIFY(false, "Unhandled operator", op);
                 __builtin_unreachable();

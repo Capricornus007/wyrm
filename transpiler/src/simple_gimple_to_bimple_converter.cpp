@@ -109,6 +109,19 @@ public:
                     }
                     return std::make_unique<bimple::struct_type>(std::move(fields), type_size(type));
                 }
+            // MLFS patch: vtable arrays (_ZTV*) - model as an aggregate of elements
+            case ARRAY_TYPE:
+                {
+                    std::vector<std::unique_ptr<bimple::type>> elems;
+                    std::size_t total = type_size(type);
+                    std::size_t esz = TYPE_SIZE(TREE_TYPE(type)) ? type_size(TREE_TYPE(type)) : 0;
+                    std::size_t cnt = (esz && total >= esz) ? (total / esz) : 1;
+                    if(cnt == 0) cnt = 1;
+                    for(std::size_t i = 0; i < cnt; ++i) {
+                        elems.push_back(generate_type(TREE_TYPE(type)));
+                    }
+                    return std::make_unique<bimple::struct_type>(std::move(elems), total);
+                }
             // MLFS patch: C++ METHOD_TYPE - args come from TYPE_ARG_TYPES, not DECL_ARGUMENTS
             case METHOD_TYPE:
                 {
@@ -231,6 +244,14 @@ public:
                     // MLFS patch: &PARAM_DECL -> variable atom (LLVM %name), not global @name.
                     // This fixes member calls like S::f(&s) where s is a parameter.
                     if(TREE_CODE(op) == PARM_DECL || TREE_CODE(op) == VAR_DECL) {
+                        // MLFS patch: address of a struct-typed local/param is an
+                        // alloca+store materialization, not a plain SSA register.
+                        if(TREE_CODE(TREE_TYPE(op)) == RECORD_TYPE) {
+                            return std::make_unique<bimple::local_addr>(
+                                get_identifier_value(op),
+                                generate_type(TREE_TYPE(node))
+                            );
+                        }
                         return std::make_unique<bimple::variable>(
                             get_identifier_value(op),
                             generate_type(TREE_TYPE(node))
@@ -352,6 +373,18 @@ public:
         tree_code code = gimple_assign_rhs_code(statement);
         tree lhs = gimple_assign_lhs(statement);
         tree rhs = gimple_assign_rhs1(statement);
+        // MLFS patch: s.x = v  (struct field store, value semantics)
+        if(TREE_CODE(lhs) == COMPONENT_REF) {
+            tree base = TREE_OPERAND(lhs, 0);
+            tree field = TREE_OPERAND(lhs, 1);
+            std::size_t cfidx = field_index(TREE_TYPE(base), field);
+            return std::make_unique<bimple::unary_assignment>(
+                generate_atom(base),
+                generate_atom(rhs),
+                bimple::operators::field_set,
+                cfidx
+            );
+        }
         bimple::operators op;
         std::size_t fidx = 0;
         switch(code) {
@@ -397,6 +430,10 @@ public:
 
     std::unique_ptr<bimple::assignment> generate_assignment(gassign* statement) {
         tree_code code = gimple_assign_rhs_code(statement);
+        // MLFS patch: skip GCC artificial CONSTRUCTOR assignments (__CLOBBER(eos))
+        if(code == CONSTRUCTOR) {
+            return nullptr;
+        }
         switch(get_gimple_rhs_class(code)) {
             case GIMPLE_BINARY_RHS:
                 return generate_binary_assignment(statement);
@@ -596,6 +633,26 @@ public:
                         bimple::operators::assign
                     )
                 );
+            }
+        }
+        // MLFS patch: initialize struct-typed local variables (value semantics)
+        {
+            vec<tree, va_gc> *decls = fun->local_decls;
+            if(decls) {
+                for(unsigned i = 0; i < vec_safe_length(decls); ++i) {
+                    tree var = (*decls)[i];
+                    if(TREE_CODE(var) == VAR_DECL && TREE_CODE(TREE_TYPE(var)) == RECORD_TYPE
+                       && DECL_NAME(var) != NULL_TREE) {
+                        std::string vname(gcc_str(DECL_NAME(var)->identifier.id.str));
+                        entry_bb.statements.push_back(
+                            std::make_unique<bimple::unary_assignment>(
+                                std::make_unique<bimple::variable>(std::string(vname), generate_type(TREE_TYPE(var))),
+                                std::make_unique<bimple::variable>(std::move(vname), generate_type(TREE_TYPE(var))),
+                                bimple::operators::zero_init
+                            )
+                        );
+                    }
+                }
             }
         }
         function.basic_blocks.push_back(std::move(entry_bb));
