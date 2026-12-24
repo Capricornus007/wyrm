@@ -70,8 +70,10 @@ public:
         return TREE_INT_CST_LOW(TYPE_SIZE(type));
     }
 
-    // 2026-12-25：自動儲存期的區域變數（非 static、非 extern、位於函式內）。
+    // 2026-12-25：自動儲存期的區域變數（非 static、非 extern、位於函式內），
+    // 包含參數與回傳值（PARM_DECL／RESULT_DECL）。
     bool is_local_var(tree node) {
+        if(TREE_CODE(node) == PARM_DECL || TREE_CODE(node) == RESULT_DECL) return true;
         if(TREE_CODE(node) != VAR_DECL) return false;
         tree ctx = DECL_CONTEXT(node);
         return ctx != NULL_TREE && TREE_CODE(ctx) == FUNCTION_DECL
@@ -79,9 +81,22 @@ public:
     }
 
     std::string decl_name(tree node) {
-        tree n = DECL_ASSEMBLER_NAME(node);
+        tree n = NULL_TREE;
+        // 2026-12-25：只有 FUNCTION_DECL 或靜態儲存期 VAR_DECL 才保證有
+        // DECL_ASSEMBLER_NAME；對自動變數呼叫會觸發
+        // lhd_set_decl_assembler_name 的 gcc_assert 崩潰。
+        if(TREE_CODE(node) == FUNCTION_DECL ||
+           (TREE_CODE(node) == VAR_DECL &&
+            (TREE_STATIC(node) || DECL_EXTERNAL(node) || TREE_PUBLIC(node)))) {
+            n = DECL_ASSEMBLER_NAME(node);
+        }
         if(n == NULL_TREE) n = DECL_NAME(node);
-        return gcc_str(n->identifier.id.str);
+        std::string name = gcc_str(n->identifier.id.str);
+        // 2026-12-25：GCC 對使用者指定 assembler name（例如 glibc 的
+        // __asm__("__isoc23_strtol")，見 varasm.cc set_user_assembler_name）
+        // 會在名稱前加 '*'，代表原樣輸出、不加目標平台前綴；LLVM IR 不需要這個字元。
+        if(!name.empty() && name[0] == '*') name.erase(0, 1);
+        return name;
     }
 
     std::unique_ptr<bimple::atom> make_var_addr(tree node) {
@@ -90,10 +105,13 @@ public:
         );
         uint64_t storage_bytes = type_size(TREE_TYPE(node)) / 8;
         if(storage_bytes == 0) storage_bytes = 1;
-        std::string name = decl_name(node);
         if(is_local_var(node)) {
-            return std::make_unique<bimple::local_addr>(std::move(name), std::move(ptr_type), storage_bytes);
+            // 區域變數用 ACE 名稱 + UID 當唯一 key，避免不同 scope 同名變數撞在一起。
+            std::string lname = std::string(gcc_str(DECL_NAME(node)->identifier.id.str))
+                + "." + std::to_string(DECL_UID(node));
+            return std::make_unique<bimple::local_addr>(std::move(lname), std::move(ptr_type), storage_bytes);
         }
+        std::string name = decl_name(node);
         auto ae = std::make_unique<bimple::addr_expr>(std::move(name), std::move(ptr_type));
         ae->is_variable = true;
         ae->storage_size = storage_bytes;
@@ -108,6 +126,89 @@ public:
             }
         }
         return ae;
+    }
+
+    std::unique_ptr<bimple::atom> make_string_addr(tree str) {
+        std::string bytes(TREE_STRING_POINTER(str), TREE_STRING_LENGTH(str));
+        return std::make_unique<bimple::addr_expr>(
+            wyrm_globals::intern_string(std::move(bytes)),
+            generate_type(TREE_TYPE(str))
+        );
+    }
+
+    uint64_t element_byte_size(tree type) {
+        uint64_t bytes = type_size(type) / 8;
+        if(bytes == 0) bytes = 1;
+        return bytes;
+    }
+
+    // 2026-12-25：取得任意 tree 節點的位址（處理 &"str"[0]、&arr[i] 等）。
+    std::unique_ptr<bimple::atom> make_address_of(tree node) {
+        switch(TREE_CODE(node)) {
+            case STRING_CST:
+                return make_string_addr(node);
+            case VAR_DECL:
+                return make_var_addr(node);
+            case ARRAY_REF: {
+                auto base = make_address_of(TREE_OPERAND(node, 0));
+                tree idx = TREE_OPERAND(node, 1);
+                uint64_t esize = element_byte_size(TREE_TYPE(node));
+                auto ptr_type = std::make_unique<bimple::pointer>(generate_type(TREE_TYPE(node)), 64);
+                if(idx && TREE_CODE(idx) == INTEGER_CST) {
+                    int64_t i = static_cast<int64_t>(TREE_INT_CST_LOW(idx));
+                    tree low = TREE_OPERAND(node, 2);
+                    int64_t lo = (low && TREE_CODE(low) == INTEGER_CST)
+                        ? static_cast<int64_t>(TREE_INT_CST_LOW(low)) : 0;
+                    uint64_t byte_off = static_cast<uint64_t>((i - lo) * static_cast<int64_t>(esize));
+                    if(byte_off == 0) {
+                        return base;
+                    }
+                    auto off = std::make_unique<bimple::integer_constant>(
+                        byte_off, std::make_unique<bimple::integer>(64, false, 64)
+                    );
+                    return std::make_unique<bimple::pointer_offset>(
+                        std::move(base), std::move(off), 1, std::move(ptr_type)
+                    );
+                }
+                auto idx_atom = generate_atom(idx);
+                return std::make_unique<bimple::pointer_offset>(
+                    std::move(base), std::move(idx_atom), esize, std::move(ptr_type)
+                );
+            }
+            default:
+                return generate_atom(node);
+        }
+    }
+
+    // 2026-12-25：ARRAY_REF 取值（arr[i]、"str"[i]）。
+    std::unique_ptr<bimple::atom> make_array_ref(tree node) {
+        auto base = make_address_of(TREE_OPERAND(node, 0));
+        tree idx = TREE_OPERAND(node, 1);
+        uint64_t esize = element_byte_size(TREE_TYPE(node));
+        auto elem_type = generate_type(TREE_TYPE(node));
+        if(idx && TREE_CODE(idx) == INTEGER_CST) {
+            int64_t i = static_cast<int64_t>(TREE_INT_CST_LOW(idx));
+            tree low = TREE_OPERAND(node, 2);
+            int64_t lo = (low && TREE_CODE(low) == INTEGER_CST)
+                ? static_cast<int64_t>(TREE_INT_CST_LOW(low)) : 0;
+            uint64_t byte_off = static_cast<uint64_t>((i - lo) * static_cast<int64_t>(esize));
+            auto off = std::make_unique<bimple::integer_constant>(
+                byte_off, std::make_unique<bimple::integer>(64, false, 64)
+            );
+            return std::make_unique<bimple::mem_ref>(
+                std::move(base), std::move(off), std::move(elem_type)
+            );
+        }
+        auto zero = std::make_unique<bimple::integer_constant>(
+            0, std::make_unique<bimple::integer>(64, false, 64)
+        );
+        auto step = std::make_unique<bimple::integer_constant>(
+            esize, std::make_unique<bimple::integer>(64, false, 64)
+        );
+        return std::make_unique<bimple::mem_ref>(
+            std::move(base), std::move(zero), std::move(elem_type),
+            generate_atom(idx), std::move(step)
+        );
     }
 
     std::unique_ptr<bimple::type> generate_type(tree type) {
@@ -183,9 +284,9 @@ public:
         switch(TREE_CODE(node)) {
             case FUNCTION_DECL:
                 // TODO Probably wrong
-                return gcc_str(DECL_ASSEMBLER_NAME(node)->identifier.id.str);
+                return decl_name(node);
             case VAR_DECL:
-                return gcc_str(DECL_ASSEMBLER_NAME(node)->identifier.id.str);
+                return decl_name(node);
             default:
                 VERIFY(
                     false,
@@ -224,6 +325,8 @@ public:
                         std::move(base), std::move(off), generate_type(TREE_TYPE(node))
                     );
                 }
+            case ARRAY_REF:
+                return make_array_ref(node);
             case MEM_REF:
                 return std::make_unique<bimple::mem_ref>(
                     generate_atom(TREE_OPERAND(node, 0)),
@@ -243,15 +346,14 @@ public:
             case ADDR_EXPR:
                 // seems to be used for referencing storage or global items, e.g. function names
                 if(TREE_CODE(TREE_OPERAND(node, 0)) == STRING_CST) {
-                    tree str = TREE_OPERAND(node, 0);
-                    std::string bytes(TREE_STRING_POINTER(str), TREE_STRING_LENGTH(str));
-                    return std::make_unique<bimple::addr_expr>(
-                        wyrm_globals::intern_string(std::move(bytes)),
-                        generate_type(TREE_TYPE(node))
-                    );
+                    return make_string_addr(TREE_OPERAND(node, 0));
                 }
                 if(TREE_CODE(TREE_OPERAND(node, 0)) == VAR_DECL) {
                     return make_var_addr(TREE_OPERAND(node, 0));
+                }
+                // 2026-12-25：&arr[i] / &"str"[i]（GIMPLE 常見形式：ADDR_EXPR(ARRAY_REF(...))）
+                if(TREE_CODE(TREE_OPERAND(node, 0)) == ARRAY_REF) {
+                    return make_address_of(TREE_OPERAND(node, 0));
                 }
                 return std::make_unique<bimple::addr_expr>(
                     get_referenced_value(TREE_OPERAND(node, 0)),
@@ -359,9 +461,13 @@ public:
                 op = bimple::operators::assign;
                 break;
             case VAR_DECL:
+            case ARRAY_REF:
             case MEM_REF:
             case TARGET_MEM_REF:
                 op = bimple::operators::mem_ref;
+                break;
+            case ADDR_EXPR:
+                op = bimple::operators::assign;
                 break;
             case BIT_NOT_EXPR:
                 op = bimple::operators::bit_not;
@@ -561,7 +667,7 @@ public:
 
     bimple::function generate_function(function* fun) {
         bimple::function function;
-        function.identifier = gcc_str(DECL_ASSEMBLER_NAME(fun->decl)->identifier.id.str);
+        function.identifier = decl_name(fun->decl);
         function.return_type = generate_type(TREE_TYPE(TREE_TYPE(fun->decl)));
         tree arg = DECL_ARGUMENTS(fun->decl);
         while(arg) {

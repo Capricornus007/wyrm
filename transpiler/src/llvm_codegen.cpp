@@ -28,6 +28,9 @@ class llvm_codegen::impl {
     std::vector<std::string> globals;
     std::vector<std::string> allocas;
     std::unordered_map<std::string, std::string> local_addrs;
+    // 2026-12-25：generate_atom 需要插入指令時（例如 pointer_offset 的 GEP），
+    // 先暫存在這裡，由 generate_statement 統一補在述句前面。
+    std::vector<std::string> pending;
     // bimple name -> llvm ir name
     std::unordered_map<std::string, std::string> name_map;
     // temporaries used for conditional results
@@ -58,6 +61,20 @@ public:
             VERIFY(false, "Unhandled type", type->tag);
             __builtin_unreachable();
         }
+    }
+
+    // 2026-12-25：LLVM IR 不接受把整數常數直接當成指標運算元（例如 ptr 0），
+    // 必須是 null 或 inttoptr。只在「此處型別就是指標」的情境呼叫。
+    std::string generate_pointer_atom(const std::unique_ptr<bimple::atom>& atom) {
+        if(auto* ic = bimple::downcast<bimple::integer_constant>(atom)) {
+            if(ic->value == 0) return "null";
+            return fmt::format("inttoptr (i64 {} to ptr)", ic->value);
+        }
+        return generate_atom(atom);
+    }
+
+    bool is_pointer_type(const std::unique_ptr<bimple::type>& type) {
+        return type && bimple::downcast<bimple::pointer>(type) != nullptr;
     }
 
     std::string generate_atom(const std::unique_ptr<bimple::atom>& atom) {
@@ -110,6 +127,22 @@ public:
             if(sz == 0) sz = 1;
             allocas.push_back(fmt::format("{} = alloca i8, i64 {}, align 16", tmp, sz));
             local_addrs.emplace(ptr->name, tmp);
+            return tmp;
+        } else if(auto* ptr = bimple::downcast<bimple::pointer_offset>(atom)) {
+            // 2026-12-25：pointer_offset → 位元組 GEP（scale 為元素大小）。
+            std::string base = generate_atom(ptr->base);
+            std::string off = generate_atom(ptr->offset);
+            if(ptr->scale != 1) {
+                auto mt = new_temp();
+                pending.push_back(fmt::format(
+                    "{} = mul i64 {}, {}", mt, off, ptr->scale
+                ));
+                off = mt;
+            }
+            auto tmp = new_temp();
+            pending.push_back(fmt::format(
+                "{} = getelementptr inbounds i8, ptr {}, i64 {}", tmp, base, off
+            ));
             return tmp;
         } else if(auto* ptr = bimple::downcast<bimple::integer_constant>(atom)) {
             uint64_t v = ptr->value;
@@ -168,10 +201,13 @@ public:
             auto pos = addr_code.rfind(" = getelementptr inbounds i8, ptr ");
             auto addr_start = addr_code.rfind('%', pos) ;
             auto addr = addr_code.substr(addr_start, addr_code.find(' ', addr_start) - addr_start);
+            std::string store_val = is_pointer_type(assignment->rhs->type)
+                ? generate_pointer_atom(assignment->rhs)
+                : generate_atom(assignment->rhs);
             return addr_code + "\n" + fmt::format(
                 "store {} {}, ptr {}",
                 generate_type(assignment->rhs->type),
-                generate_atom(assignment->rhs),
+                store_val,
                 addr
             );
         }
@@ -217,7 +253,7 @@ public:
             return fmt::format(
                 "{} = bitcast ptr {} to ptr",
                 lhs,
-                rhs
+                generate_pointer_atom(assignment->rhs)
             );
         }
         // 2026-12-25：GIMPLE 常見的 int <-> pointer 轉換（nop_expr）。
@@ -421,6 +457,34 @@ public:
 
     std::string generate_boolean_assignment(const bimple::binary_assignment* assignment) {
         ASSERT(*assignment->rhs1->type == *assignment->rhs2->type);
+        // 2026-12-25：支援指標比較（例如 `int x = p != 0;`）。
+        if(assignment->rhs1->type->tag == bimple::type_tag::pointer) {
+            auto tmp = new_temp();
+            auto lhs = generate_atom(assignment->lhs);
+            auto rhs1 = generate_pointer_atom(assignment->rhs1);
+            auto rhs2 = generate_pointer_atom(assignment->rhs2);
+            std::string pred;
+            switch(assignment->op) {
+                case bimple::operators::eq: pred = "eq"; break;
+                case bimple::operators::neq: pred = "ne"; break;
+                case bimple::operators::lt: pred = "ult"; break;
+                case bimple::operators::gt: pred = "ugt"; break;
+                case bimple::operators::lteq: pred = "ule"; break;
+                case bimple::operators::gteq: pred = "uge"; break;
+                default: VERIFY(false, "Unhandled pointer comparison", assignment->op); __builtin_unreachable();
+            }
+            auto lhs_bits = VERIFY(bimple::downcast<bimple::integer>(assignment->lhs->type))->bits;
+            if(lhs_bits > 1) {
+                return join(
+                    {
+                        fmt::format("{} = icmp {} ptr {}, {}", tmp, pred, rhs1, rhs2),
+                        fmt::format("{} = zext i1 {} to {}", lhs, tmp, generate_type(assignment->lhs->type))
+                    },
+                    '\n'
+                );
+            }
+            return fmt::format("{} = icmp {} ptr {}, {}", lhs, pred, rhs1, rhs2);
+        }
         ASSERT(assignment->rhs1->type->tag == bimple::type_tag::integer || assignment->rhs1->type->tag == bimple::type_tag::real);
         auto lhs_type = ASSERT(bimple::downcast<bimple::integer>(assignment->lhs->type));
         // simple arithmetic (add, mul, div, ...)
@@ -482,35 +546,20 @@ public:
     }
 
     std::string generate_pointer_arithmetic_assignment(const bimple::binary_assignment* assignment) {
-        // ASSERT(*assignment->rhs1->type == *assignment->rhs2->type);
-        auto tmp1 = new_temp();
-        auto tmp2 = new_temp();
+        // 2026-12-25：GIMPLE 的 POINTER_PLUS_EXPR 第二運算元是以位元組計的位移
+        // （例如 int* p + 4*i 會給 4 的倍數）。原本除以「目標型別大小」再以該型別做
+        // GEP，遇到指向陣列的指標（int (*)[4]）會因 ARRAY_TYPE 被轉成 ptr 而算錯。
+        // 直接用 i8 GEP 加原始位元組數，對所有指標型別都正確。
         auto lhs = generate_atom(assignment->lhs);
-        auto rhs1 = generate_atom(assignment->rhs1);
+        auto rhs1 = generate_pointer_atom(assignment->rhs1);
         auto rhs2 = generate_atom(assignment->rhs2);
-        // TODO: Don't hardcode i64
-        // TODO: Assuming rhs1 is the ptr
         VERIFY(assignment->op == bimple::operators::pointer_add);
-        auto scaled = new_temp();
-        return join(
-            {
-                fmt::format(
-                    "{} = udiv {} {}, {}",
-                    scaled,
-                    generate_type(assignment->rhs2->type),
-                    rhs2,
-                    VERIFY(bimple::downcast<bimple::pointer>(assignment->rhs1->type))->target_type->size
-                ),
-                fmt::format(
-                    "{} = getelementptr inbounds {}, ptr {}, {} {}",
-                    lhs,
-                    generate_type(VERIFY(bimple::downcast<bimple::pointer>(assignment->rhs1->type))->target_type), //generate_type(assignment->rhs1->type),
-                    rhs1,
-                    generate_type(assignment->rhs2->type),
-                    scaled
-                )
-            },
-            '\n'
+        return fmt::format(
+            "{} = getelementptr inbounds i8, ptr {}, {} {}",
+            lhs,
+            rhs1,
+            generate_type(assignment->rhs2->type),
+            rhs2
         );
     }
 
@@ -587,11 +636,7 @@ public:
     }
 
     std::string pointer_operand(const std::unique_ptr<bimple::atom>& atom) {
-        if(auto* ic = bimple::downcast<bimple::integer_constant>(atom)) {
-            if(ic->value == 0) return "null";
-            return fmt::format("inttoptr (i64 {} to ptr)", ic->value);
-        }
-        return generate_atom(atom);
+        return generate_pointer_atom(atom);
     }
 
     std::string generate_cond(const bimple::cond* cond) {
@@ -616,7 +661,7 @@ public:
                 "{} = icmp {} ptr {}, {}",
                 tmp,
                 pred,
-                lhs,
+                generate_pointer_atom(cond->lhs),
                 pointer_operand(cond->rhs)
             );
         } else if(cond->lhs->type->tag == bimple::type_tag::integer) {
@@ -643,7 +688,25 @@ public:
         }
     }
 
+    // 2026-12-25：把 generate_atom 暫存的指令補在述句之前。
+    std::string with_pending(std::string body) {
+        if(pending.empty()) return body;
+        std::string prefix;
+        for(const auto& line : pending) {
+            prefix += line;
+            prefix += "\n";
+        }
+        pending.clear();
+        return prefix + body;
+    }
+
     std::string generate_statement(const std::unique_ptr<bimple::statement>& statement) {
+        pending.clear();
+        std::string body = generate_statement_inner(statement);
+        return with_pending(std::move(body));
+    }
+
+    std::string generate_statement_inner(const std::unique_ptr<bimple::statement>& statement) {
         if(auto* ptr = bimple::downcast<bimple::unary_assignment>(statement)) {
             return generate_unary_assignment(ptr);
         } else if(auto* ptr = bimple::downcast<bimple::binary_assignment>(statement)) {
@@ -652,10 +715,13 @@ public:
             return generate_cond(ptr);
         } else if(auto* ptr = bimple::downcast<bimple::function_return>(statement)) {
             if(ptr->value) {
+                std::string ret_val = is_pointer_type(ptr->value->type)
+                    ? generate_pointer_atom(ptr->value)
+                    : generate_atom(ptr->value);
                 return fmt::format(
                     "ret {} {}",
                     generate_type(ptr->value->type),
-                    generate_atom(ptr->value)
+                    ret_val
                 );
             } else {
                 return "ret void";
@@ -667,7 +733,10 @@ public:
             auto args = format_list(
                 ptr->args,
                 [this] (const std::unique_ptr<bimple::atom>& arg) {
-                    return fmt::format("{} noundef {}", generate_type(arg->type), generate_atom(arg));
+                    std::string val = is_pointer_type(arg->type)
+                        ? generate_pointer_atom(arg)
+                        : generate_atom(arg);
+                    return fmt::format("{} noundef {}", generate_type(arg->type), val);
                 }
             );
             // 2026-12-25：LLVM IR 需要外部函式宣告（如 printf）。
@@ -723,7 +792,9 @@ public:
                     const auto& [src, val] = pair;
                     return fmt::format(
                         "[ {}, %{} ]",
-                        generate_atom(val),
+                        is_pointer_type(phi.result.type)
+                            ? generate_pointer_atom(val)
+                            : generate_atom(val),
                         llvm_bb(src)
                     );
                 }
@@ -799,7 +870,8 @@ public:
             if(bb.index == 1) continue; // TODO
             code += fmt::format("{}:\n", llvm_bb(bb.index));
             for(const auto& phi : bb.phis) {
-                code += indent(generate_phi(phi), 4, ' ') + "\n";
+                pending.clear();
+                code += indent(with_pending(generate_phi(phi)), 4, ' ') + "\n";
             }
             for(const auto& statement : bb.statements) {
                 code += indent(generate_statement(statement), 4, ' ') + "\n";

@@ -215,6 +215,7 @@ namespace bimple {
         variable,
         addr_expr,
         local_addr,
+        pointer_offset,
         mem_ref,
         integer_constant,
         real_constant
@@ -289,6 +290,35 @@ namespace bimple {
         }
         static constexpr atom_tag struct_tag() {
             return atom_tag::local_addr;
+        }
+    };
+
+    // 2026-12-25：位址運算（&arr[i] 等），對應 LLVM IR 的位元組 GEP。
+    // offset 是元素索引（若 scale > 1 會先乘上 scale 得到位元組位移）。
+    struct pointer_offset : public atom {
+        std::unique_ptr<atom> base;
+        std::unique_ptr<atom> offset;
+        uint64_t scale = 1;
+        pointer_offset() : atom(struct_tag(), nullptr) {}
+        pointer_offset(
+            std::unique_ptr<atom>&& base,
+            std::unique_ptr<atom>&& offset,
+            uint64_t scale,
+            std::unique_ptr<bimple::type>&& type
+        ) :
+            atom(struct_tag(), std::move(type)),
+            base(std::move(base)),
+            offset(std::move(offset)),
+            scale(scale) {}
+        std::string to_string(bool types = false) const {
+            if(types) {
+                return fmt::format("({} + {}*{}) [{}]", base->to_string(), offset->to_string(), scale, type->to_string());
+            } else {
+                return fmt::format("({} + {}*{})", base->to_string(), offset->to_string(), scale);
+            }
+        }
+        static constexpr atom_tag struct_tag() {
+            return atom_tag::pointer_offset;
         }
     };
 
