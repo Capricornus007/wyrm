@@ -21,6 +21,56 @@ g++-11 ../alive-tests/2_basic_integer_arithmetic.cpp -fplugin=./libplugin.so
 # A bunch of junk will be printed to stdout and llvm ir will be written to x.ll
 ```
 
+## GCC LTO support and `wyrm-lto` (Capricornus007 fork)
+
+This fork adds support for participating in GCC LTO (the `lto1` stage) and a
+driver that produces an executable from Wyrm's LLVM IR with clang + lld:
+
+- The plugin registers its transpilation pass after the `optimized` pass
+  (instead of `ssa`) and flushes the module in `PLUGIN_FINISH_UNIT`.
+- Environment variables: `WYRM_IR_OUT` (output `.ll` path; default `x.ll`),
+  `WYRM_LTO_ONLY` (skip transpiling in `cc1`, only emit from `lto1`),
+  `WYRM_VERBOSE` (print plugin diagnostics).
+- Diagnostics go to stderr so `lto-wrapper` does not mistake them for object
+  file names.
+- The transpiler handles string constants, global variables, external
+  function declarations, void functions, `ARRAY_REF`, `TARGET_MEM_REF`,
+  pointer arithmetic (byte GEP), int/pointer conversions, and pointer
+  constants.
+
+Driver usage:
+
+```bash
+# Full GCC LTO -> Wyrm IR -> clang+lld executable
+./wyrm-lto -O1 -o hello hello.c
+
+# Multiple translation units (all merged by lto1)
+./wyrm-lto -O1 -o app main.c lib.c
+
+# Only emit the merged LLVM IR
+./wyrm-lto --emit-llvm -o app.ll main.c lib.c
+
+# Single-TU / cc1 mode (no LTO), one IR file per translation unit
+./wyrm-lto --emit-llvm -c -O1 -o main.ll main.c
+./wyrm-lto --emit-llvm -c -O1 -o lib.ll lib.c
+clang -fuse-ld=lld -O1 main.ll lib.ll -o app
+```
+
+Test:
+
+```bash
+cd transpiler/lto-tests
+./run.sh
+```
+
+`wyrm-lto` honours `WYRM_PLUGIN` (default `/usr/lib/wyrm/libplugin.so`),
+`CLANG` (default `clang`) and `GCC_CC` (default `gcc`).
+
+Known limitations: struct/union types and aggregate initialization
+(non-clobber `CONSTRUCTOR`), inline assembly (`GIMPLE_ASM`), `switch`,
+vectors, C++, complex numbers, some builtins, and target calling
+conventions / struct-by-value ABI.
+
 Example:
 ```c
 int __GIMPLE(ssa)
