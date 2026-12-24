@@ -15,6 +15,7 @@
 # 環境變數：
 #   WYRM_PLUGIN   libplugin.so 路徑（預設 /usr/lib/wyrm/libplugin.so）
 #   CLANG          clang 執行檔（預設 clang）
+#   GCC_CC         gcc 執行檔（預設 gcc）
 set -eu
 
 PLUGIN="${WYRM_PLUGIN:-/usr/lib/wyrm/libplugin.so}"
@@ -45,6 +46,12 @@ done
 
 [ -f "$PLUGIN" ] || { echo "wyrm-lto: 找不到 plugin: $PLUGIN" >&2; exit 2; }
 
+# 確保 plugin 執行時找得到同目錄的 libassert.so / libfmt.so.10（不依賴建置時 RUNPATH）
+WYRM_LIBDIR="$(cd "$(dirname "$PLUGIN")" && pwd)"
+LD_LIBRARY_PATH="$WYRM_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+GCC_BIN="${GCC_CC:-gcc}"
+
 # 分離只給 GCC 與只給 clang 的旗標
 GCC_ARGS=()
 CLANG_ARGS=()
@@ -73,7 +80,7 @@ rm -f "$IR"
 if [ "$COMPILE_ONLY" = 1 ]; then
     # 單一 TU 編譯模式：plugin 在 cc1 的 optimized pass 輸出 IR（不經 LTO）。
     # WYRM_LTO_ONLY 不設定，讓 cc1 也輸出。
-    WYRM_IR_OUT="$IR" "${GCC_CC:-gcc}" "${GCC_ARGS[@]}" \
+    WYRM_IR_OUT="$IR" "$GCC_BIN" "${GCC_ARGS[@]}" \
         -fplugin="$PLUGIN" -o "$TMP/input.o" || {
         echo "wyrm-lto: GCC 編譯階段失敗" >&2; exit 1; }
     [ -s "$IR" ] || { echo "wyrm-lto: Wyrm 沒有產生 LLVM IR" >&2; exit 1; }
@@ -87,7 +94,7 @@ fi
 
 # 完整 LTO 模式：GCC 先跑 lto1（plugin 在 lto1 optimized pass 輸出合併後的 IR），
 # GCC 自己的連結結果寫到暫存檔並丟棄；最終產物由 clang+lld 從 Wyrm IR 產生。
-WYRM_IR_OUT="$IR" WYRM_LTO_ONLY=1 gcc "${GCC_ARGS[@]}" \
+WYRM_IR_OUT="$IR" WYRM_LTO_ONLY=1 "$GCC_BIN" "${GCC_ARGS[@]}" \
     -flto -flto-partition=one -fplugin="$PLUGIN" -o "$TMP/gcc-out" || {
     echo "wyrm-lto: GCC LTO 階段失敗" >&2; exit 1; }
 [ -s "$IR" ] || { echo "wyrm-lto: Wyrm 沒有在 LTO 階段產生 LLVM IR" >&2; exit 1; }
