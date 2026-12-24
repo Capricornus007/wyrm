@@ -41,6 +41,7 @@
 #include "bimple.h"
 #include "utils.h"
 #include "simple_gimple_to_bimple_converter.h"
+#include "wyrm_globals.h"
 
 using namespace std::string_literals;
 
@@ -69,6 +70,46 @@ public:
         return TREE_INT_CST_LOW(TYPE_SIZE(type));
     }
 
+    // 2026-12-25：自動儲存期的區域變數（非 static、非 extern、位於函式內）。
+    bool is_local_var(tree node) {
+        if(TREE_CODE(node) != VAR_DECL) return false;
+        tree ctx = DECL_CONTEXT(node);
+        return ctx != NULL_TREE && TREE_CODE(ctx) == FUNCTION_DECL
+            && !TREE_STATIC(node) && !DECL_EXTERNAL(node);
+    }
+
+    std::string decl_name(tree node) {
+        tree n = DECL_ASSEMBLER_NAME(node);
+        if(n == NULL_TREE) n = DECL_NAME(node);
+        return gcc_str(n->identifier.id.str);
+    }
+
+    std::unique_ptr<bimple::atom> make_var_addr(tree node) {
+        auto ptr_type = std::make_unique<bimple::pointer>(
+            generate_type(TREE_TYPE(node)), 64
+        );
+        uint64_t storage_bytes = type_size(TREE_TYPE(node)) / 8;
+        if(storage_bytes == 0) storage_bytes = 1;
+        std::string name = decl_name(node);
+        if(is_local_var(node)) {
+            return std::make_unique<bimple::local_addr>(std::move(name), std::move(ptr_type), storage_bytes);
+        }
+        auto ae = std::make_unique<bimple::addr_expr>(std::move(name), std::move(ptr_type));
+        ae->is_variable = true;
+        ae->storage_size = storage_bytes;
+        ae->is_array_storage = (TREE_CODE(TREE_TYPE(node)) == ARRAY_TYPE);
+        // 有實體定義（非 extern）的全域／靜態變數。
+        if(!DECL_EXTERNAL(node)) {
+            ae->is_definition = true;
+            tree init = DECL_INITIAL(node);
+            if(!ae->is_array_storage && init && TREE_CODE(init) == INTEGER_CST) {
+                ae->has_initializer = true;
+                ae->initializer = static_cast<uint64_t>(TREE_INT_CST_LOW(init));
+            }
+        }
+        return ae;
+    }
+
     std::unique_ptr<bimple::type> generate_type(tree type) {
         switch(TREE_CODE(type)) {
             case VOID_TYPE:
@@ -83,18 +124,26 @@ public:
                 return std::make_unique<bimple::real>(unsigned(TYPE_PRECISION(type)), type_size(type));
             case POINTER_TYPE:
                 return std::make_unique<bimple::pointer>(generate_type(TREE_TYPE(type)), type_size(type));
+            case ARRAY_TYPE:
+                // 2026-12-25：字串常值等的 ADDR_EXPR 型別可能是 array_type；
+                // 在 LLVM IR 位址就是 ptr，元素型別保留給後續 GEP。
+                return std::make_unique<bimple::pointer>(generate_type(TREE_TYPE(type)), type_size(type));
             case FUNCTION_TYPE:
                 {
                     auto return_type = generate_type(TREE_TYPE(type));
                     std::vector<std::unique_ptr<bimple::type>> args;
-                    tree arg = DECL_ARGUMENTS(type);
-                    while(arg) {
-                        args.push_back(generate_type(TREE_TYPE(arg)));
-                        arg = DECL_CHAIN(arg);
+                    // 2026-12-25：原本對 FUNCTION_TYPE 呼叫 DECL_ARGUMENTS(type)
+                    // 會觸發 tree check（expected function_decl, have function_type）。
+                    // 型别本身的參數型别清單在 TYPE_ARG_TYPES。
+                    for(tree arg = TYPE_ARG_TYPES(type); arg; arg = TREE_CHAIN(arg)) {
+                        tree argtype = TREE_VALUE(arg);
+                        if(argtype == void_type_node) break;
+                        args.push_back(generate_type(argtype));
                     }
                     return std::make_unique<bimple::function_type>(
                         std::move(return_type),
-                        std::move(args)
+                        std::move(args),
+                        stdarg_p(type)
                     );
                 }
             default:
@@ -135,6 +184,8 @@ public:
             case FUNCTION_DECL:
                 // TODO Probably wrong
                 return gcc_str(DECL_ASSEMBLER_NAME(node)->identifier.id.str);
+            case VAR_DECL:
+                return gcc_str(DECL_ASSEMBLER_NAME(node)->identifier.id.str);
             default:
                 VERIFY(
                     false,
@@ -155,7 +206,7 @@ public:
                 );
             case INTEGER_CST:
                 return std::make_unique<bimple::integer_constant>(
-                    TREE_INT_CST_LOW(node),
+                    static_cast<uint64_t>(TREE_INT_CST_LOW(node)),
                     generate_type(TREE_TYPE(node))
                 );
             case REAL_CST:
@@ -163,14 +214,45 @@ public:
                     stringify_real_cst(node),
                     generate_type(TREE_TYPE(node))
                 );
+            case VAR_DECL:
+                {
+                    auto base = make_var_addr(node);
+                    auto off = std::make_unique<bimple::integer_constant>(
+                        0, std::make_unique<bimple::integer>(64, false, 64)
+                    );
+                    return std::make_unique<bimple::mem_ref>(
+                        std::move(base), std::move(off), generate_type(TREE_TYPE(node))
+                    );
+                }
             case MEM_REF:
                 return std::make_unique<bimple::mem_ref>(
                     generate_atom(TREE_OPERAND(node, 0)),
                     generate_atom(TREE_OPERAND(node, 1)),
                     generate_type(TREE_TYPE(node))
                 );
+            case TARGET_MEM_REF:
+                return std::make_unique<bimple::mem_ref>(
+                    generate_atom(TMR_BASE(node)),
+                    generate_atom(TMR_OFFSET(node)),
+                    generate_type(TREE_TYPE(node)),
+                    TMR_INDEX(node) ? generate_atom(TMR_INDEX(node)) : nullptr,
+                    TMR_STEP(node) ? generate_atom(TMR_STEP(node)) : nullptr,
+                    TMR_INDEX2(node) ? generate_atom(TMR_INDEX2(node)) : nullptr,
+                    nullptr
+                );
             case ADDR_EXPR:
                 // seems to be used for referencing storage or global items, e.g. function names
+                if(TREE_CODE(TREE_OPERAND(node, 0)) == STRING_CST) {
+                    tree str = TREE_OPERAND(node, 0);
+                    std::string bytes(TREE_STRING_POINTER(str), TREE_STRING_LENGTH(str));
+                    return std::make_unique<bimple::addr_expr>(
+                        wyrm_globals::intern_string(std::move(bytes)),
+                        generate_type(TREE_TYPE(node))
+                    );
+                }
+                if(TREE_CODE(TREE_OPERAND(node, 0)) == VAR_DECL) {
+                    return make_var_addr(TREE_OPERAND(node, 0));
+                }
                 return std::make_unique<bimple::addr_expr>(
                     get_referenced_value(TREE_OPERAND(node, 0)),
                     generate_type(TREE_TYPE(node))
@@ -276,7 +358,9 @@ public:
             case FIX_TRUNC_EXPR: // used for real -> int
                 op = bimple::operators::assign;
                 break;
+            case VAR_DECL:
             case MEM_REF:
+            case TARGET_MEM_REF:
                 op = bimple::operators::mem_ref;
                 break;
             case BIT_NOT_EXPR:
@@ -302,6 +386,15 @@ public:
 
     std::unique_ptr<bimple::assignment> generate_assignment(gassign* statement) {
         tree_code code = gimple_assign_rhs_code(statement);
+        // 2026-12-25：GCC 在區域陣列/結構離開作用域時會插入
+        // `arr = __CLOBBER(eos)` 的 CONSTRUCTOR 指定；這只是告知後端可重用
+        // 儲存空間，不產生任何可觀察行為，直接略過。
+        if(code == CONSTRUCTOR) {
+            tree rhs1 = gimple_assign_rhs1(statement);
+            if(rhs1 && TREE_CLOBBER_P(rhs1)) {
+                return nullptr;
+            }
+        }
         switch(get_gimple_rhs_class(code)) {
             case GIMPLE_BINARY_RHS:
                 return generate_binary_assignment(statement);
@@ -334,7 +427,7 @@ public:
         }
         return std::make_unique<bimple::call>(
             generate_atom(fun),
-            generate_atom(lhs),
+            lhs == NULL_TREE ? nullptr : generate_atom(lhs),
             std::move(args)
         );
     }
@@ -345,7 +438,7 @@ public:
             return std::make_unique<bimple::function_return>();
         } else {
             return std::make_unique<bimple::function_return>(
-                bimple::variable {get_identifier_value(value), generate_type(TREE_TYPE(value))}
+                generate_atom(value)
             );
         }
     }
@@ -415,7 +508,6 @@ public:
     }
 
     bimple::basic_block generate_bb(basic_block bb) {
-        std::cout<<bb->index<<std::endl;
         bimple::basic_block bbb;
         bbb.index = bb->index;
         // Handle phi nodes
@@ -431,7 +523,7 @@ public:
             for (unsigned i = 0; i < gimple_phi_num_args(phi); i++) {
                 basic_block src = gimple_phi_arg_edge(phi, i)->src;
                 tree def = gimple_phi_arg_def(phi, i);
-                bimple_phi.values.push_back({src->index, bimple::variable{get_identifier_value(def), generate_type(TREE_TYPE(def))}});
+                bimple_phi.values.push_back({src->index, generate_atom(def)});
             }
             bbb.phis.push_back(std::move(bimple_phi));
         }

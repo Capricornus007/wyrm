@@ -1,0 +1,102 @@
+#!/bin/bash
+# wyrm-lto - 用 GCC LTO front-end + Wyrm GIMPLE→LLVM IR plugin 產出 LLVM IR，
+# 再由 clang + lld 編譯連結。
+#
+# 流程：
+#   C 原始碼
+#     → gcc -flto -fplugin=libplugin.so（lto1 讀 LTO bytecode、最佳化、plugin 在
+#       optimized pass 之後把合併後的 GIMPLE 轉成 LLVM IR，寫到 WYRM_IR_OUT）
+#     → clang + ld.lld（把 LLVM IR 編譯、連結成最終執行檔）
+#
+# 用法：
+#   wyrm-lto [-o OUTPUT] [--emit-llvm] [--plugin FILE] [--clang FILE] [CFLAGS...] FILES...
+#   wyrm-lto --emit-llvm -o out.ll main.c lib.c
+#
+# 環境變數：
+#   WYRM_PLUGIN   libplugin.so 路徑（預設 /usr/lib/wyrm/libplugin.so）
+#   CLANG          clang 執行檔（預設 clang）
+set -eu
+
+PLUGIN="${WYRM_PLUGIN:-/usr/lib/wyrm/libplugin.so}"
+CLANG="${CLANG:-clang}"
+OUT="a.out"
+EMIT_ONLY=0
+USER_ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o)
+            [ $# -ge 2 ] || { echo "wyrm-lto: -o 需要參數" >&2; exit 2; }
+            OUT="$2"; shift 2 ;;
+        --emit-llvm)
+            EMIT_ONLY=1; shift ;;
+        --plugin)
+            [ $# -ge 2 ] || { echo "wyrm-lto: --plugin 需要參數" >&2; exit 2; }
+            PLUGIN="$2"; shift 2 ;;
+        --clang)
+            [ $# -ge 2 ] || { echo "wyrm-lto: --clang 需要參數" >&2; exit 2; }
+            CLANG="$2"; shift 2 ;;
+        -h|--help)
+            sed -n '2,20p' "$0"; exit 0 ;;
+        *)
+            USER_ARGS+=("$1"); shift ;;
+    esac
+done
+
+[ -f "$PLUGIN" ] || { echo "wyrm-lto: 找不到 plugin: $PLUGIN" >&2; exit 2; }
+
+# 分離只給 GCC 與只給 clang 的旗標
+GCC_ARGS=()
+CLANG_ARGS=()
+COMPILE_ONLY=0
+for a in "${USER_ARGS[@]}"; do
+    case "$a" in
+        -c) COMPILE_ONLY=1; GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
+        -flto|-flto=*|-fno-lto|-fuse-linker-plugin|-fno-fat-lto-objects|-ffat-lto-objects|-fplugin=*)
+            GCC_ARGS+=("$a") ;;
+        -Wl,-plugin-opt=*|-Wl,-plugin-opt,*)
+            GCC_ARGS+=("$a") ;;
+        # C/C++ 原始碼只給 GCC front-end；最終 LLVM IR 由 Wyrm 產生，
+        # 不能讓 clang 再編一次原始碼（會 duplicate symbol main）。
+        *.c|*.cc|*.cpp|*.cxx|*.C|*.m|*.mm)
+            GCC_ARGS+=("$a") ;;
+        *)
+            GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
+    esac
+done
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/wyrm-lto.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+IR="$TMP/all.ll"
+rm -f "$IR"
+
+if [ "$COMPILE_ONLY" = 1 ]; then
+    # 單一 TU 編譯模式：plugin 在 cc1 的 optimized pass 輸出 IR（不經 LTO）。
+    # WYRM_LTO_ONLY 不設定，讓 cc1 也輸出。
+    WYRM_IR_OUT="$IR" "${GCC_CC:-gcc}" "${GCC_ARGS[@]}" \
+        -fplugin="$PLUGIN" -o "$TMP/input.o" || {
+        echo "wyrm-lto: GCC 編譯階段失敗" >&2; exit 1; }
+    [ -s "$IR" ] || { echo "wyrm-lto: Wyrm 沒有產生 LLVM IR" >&2; exit 1; }
+    if [ "$EMIT_ONLY" = 1 ]; then
+        cp "$IR" "$OUT"; echo "wyrm-lto: 已輸出 LLVM IR → $OUT" >&2; exit 0
+    fi
+    "$CLANG" -fuse-ld=lld "${CLANG_ARGS[@]}" "$IR" -o "$OUT"
+    echo "wyrm-lto: clang+lld 完成 → $OUT" >&2
+    exit 0
+fi
+
+# 完整 LTO 模式：GCC 先跑 lto1（plugin 在 lto1 optimized pass 輸出合併後的 IR），
+# GCC 自己的連結結果寫到暫存檔並丟棄；最終產物由 clang+lld 從 Wyrm IR 產生。
+WYRM_IR_OUT="$IR" WYRM_LTO_ONLY=1 gcc "${GCC_ARGS[@]}" \
+    -flto -flto-partition=one -fplugin="$PLUGIN" -o "$TMP/gcc-out" || {
+    echo "wyrm-lto: GCC LTO 階段失敗" >&2; exit 1; }
+[ -s "$IR" ] || { echo "wyrm-lto: Wyrm 沒有在 LTO 階段產生 LLVM IR" >&2; exit 1; }
+
+if [ "$EMIT_ONLY" = 1 ]; then
+    cp "$IR" "$OUT"
+    echo "wyrm-lto: 已輸出 LLVM IR → $OUT" >&2
+    exit 0
+fi
+
+"$CLANG" -fuse-ld=lld "${CLANG_ARGS[@]}" "$IR" -o "$OUT"
+echo "wyrm-lto: clang+lld 完成 → $OUT" >&2

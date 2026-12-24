@@ -7,6 +7,7 @@
 #include <memory>
 #include <sstream>
 #include <optional>
+#include <cstdint>
 
 #ifndef ASSERT_USE_MAGIC_ENUM
 #define ASSERT_USE_MAGIC_ENUM
@@ -162,10 +163,12 @@ namespace bimple {
     struct function_type : public type {
         std::unique_ptr<type> return_type;
         std::vector<std::unique_ptr<type>> args;
+        bool varargs;
         function_type(
             std::unique_ptr<type>&& return_type,
-            std::vector<std::unique_ptr<type>>&& args
-        ) : type(struct_tag(), 0), return_type(std::move(return_type)), args(std::move(args)) {}
+            std::vector<std::unique_ptr<type>>&& args,
+            bool varargs = false
+        ) : type(struct_tag(), 0), return_type(std::move(return_type)), args(std::move(args)), varargs(varargs) {}
         std::string to_string() const override {
             return fmt::format(
                 "(({}) -> {})",
@@ -211,6 +214,7 @@ namespace bimple {
     enum class atom_tag {
         variable,
         addr_expr,
+        local_addr,
         mem_ref,
         integer_constant,
         real_constant
@@ -245,6 +249,13 @@ namespace bimple {
 
     struct addr_expr : public atom {
         std::string name;
+        // 2026-12-25：ADDR_EXPR 也可能指全域/靜態變數（非函式）。
+        bool is_variable = false;
+        bool is_definition = false;
+        bool has_initializer = false;
+        bool is_array_storage = false;
+        uint64_t initializer = 0;
+        uint64_t storage_size = 0;
         addr_expr() : atom(struct_tag(), nullptr) {}
         addr_expr(std::string&& name, std::unique_ptr<bimple::type>&& type) :
             atom(struct_tag(), std::move(type)),
@@ -261,18 +272,52 @@ namespace bimple {
         }
     };
 
+    struct local_addr : public atom {
+        std::string name;
+        uint64_t storage_size = 0;
+        local_addr() : atom(struct_tag(), nullptr) {}
+        local_addr(std::string&& name, std::unique_ptr<bimple::type>&& type, uint64_t storage_size = 0) :
+            atom(struct_tag(), std::move(type)),
+            name(name),
+            storage_size(storage_size) {}
+        std::string to_string(bool types = false) const {
+            if(types) {
+                return fmt::format("&{} [{}]", name, type ? type->to_string() : std::string("?"));
+            } else {
+                return fmt::format("&{}", name);
+            }
+        }
+        static constexpr atom_tag struct_tag() {
+            return atom_tag::local_addr;
+        }
+    };
+
     struct mem_ref : public atom {
         std::unique_ptr<atom> base;
         std::unique_ptr<atom> offset;
+        // 2026-12-25：TARGET_MEM_REF 可能帶 index*step（陣列索引），
+        // 在 LLVM IR 由位元組 GEP 加總。
+        std::unique_ptr<atom> index;
+        std::unique_ptr<atom> step;
+        std::unique_ptr<atom> index2;
+        std::unique_ptr<atom> step2;
         mem_ref() : atom(struct_tag(), nullptr) {}
         mem_ref(
             std::unique_ptr<atom>&& base,
             std::unique_ptr<atom>&& offset,
-            std::unique_ptr<bimple::type>&& type
+            std::unique_ptr<bimple::type>&& type,
+            std::unique_ptr<atom>&& index = nullptr,
+            std::unique_ptr<atom>&& step = nullptr,
+            std::unique_ptr<atom>&& index2 = nullptr,
+            std::unique_ptr<atom>&& step2 = nullptr
         ) :
             atom(struct_tag(), std::move(type)),
             base(std::move(base)),
-            offset(std::move(offset)) {}
+            offset(std::move(offset)),
+            index(std::move(index)),
+            step(std::move(step)),
+            index2(std::move(index2)),
+            step2(std::move(step2)) {}
 
         std::string to_string(bool types = false) const {
             if(types) {
@@ -287,9 +332,10 @@ namespace bimple {
     };
 
     struct integer_constant : public atom {
-        int value;
+        // 2026-12-25：原本 int 會截斷 64 位整數／指標常數，改成 uint64_t。
+        uint64_t value;
         integer_constant() : atom(struct_tag(), nullptr) {}
-        integer_constant(int value, std::unique_ptr<bimple::type>&& type) :
+        integer_constant(uint64_t value, std::unique_ptr<bimple::type>&& type) :
             atom(struct_tag(), std::move(type)),
             value(value) {}
 
@@ -326,7 +372,8 @@ namespace bimple {
 
     struct phi {
         variable result;
-        std::vector<std::pair<int, variable>> values;
+        // 2026-12-25：PHI 的來源值可能是常數（例如迴圈的初始 0），改存 atom。
+        std::vector<std::pair<int, std::unique_ptr<atom>>> values;
 
         std::string to_string(bool types = false) const {
             return fmt::format(
@@ -334,8 +381,8 @@ namespace bimple {
                 result.to_string(),
                 format_list(
                     values,
-                    [] (const std::pair<int, bimple::variable>& pair) {
-                        return fmt::format("{} {}", pair.first, pair.second.to_string());
+                    [] (const std::pair<int, std::unique_ptr<atom>>& pair) {
+                        return fmt::format("{} {}", pair.first, pair.second->to_string());
                     }
                 )
             );
@@ -517,7 +564,10 @@ namespace bimple {
 
         std::string to_string(bool types = false) const override {
             std::ostringstream s;
-            s<<lhs->to_string(types)<<" = "<<fn->to_string(types)<<"(";
+            if(lhs) {
+                s<<lhs->to_string(types)<<" = ";
+            }
+            s<<fn->to_string(types)<<"(";
             bool is_first = true;
             for(const auto& arg : args) {
                 if(!is_first) {
@@ -535,9 +585,11 @@ namespace bimple {
     };
 
     struct function_return : public statement {
-        std::optional<variable> value;
+        // 2026-12-25：原本只收 variable，return 常數（如 return 0）在 optimized
+        // GIMPLE 會直接是 INTEGER_CST，導致 get_identifier_value 失敗。改存 atom。
+        std::unique_ptr<atom> value;
         function_return() : statement(struct_tag()) {};
-        function_return(variable&& value) :
+        function_return(std::unique_ptr<atom>&& value) :
                 statement(struct_tag()),
                 value(std::move(value)) {}
 

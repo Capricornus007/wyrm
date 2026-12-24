@@ -20,10 +20,14 @@
 #include "bimple.h"
 #include "utils.h"
 #include "llvm_codegen.h"
+#include "wyrm_globals.h"
 
 using namespace std::string_literals;
 
 class llvm_codegen::impl {
+    std::vector<std::string> globals;
+    std::vector<std::string> allocas;
+    std::unordered_map<std::string, std::string> local_addrs;
     // bimple name -> llvm ir name
     std::unordered_map<std::string, std::string> name_map;
     // temporaries used for conditional results
@@ -60,9 +64,61 @@ public:
         if(auto* ptr = bimple::downcast<bimple::variable>(atom)) {
             return llvm_name(ptr->name);
         } else if(auto* ptr = bimple::downcast<bimple::addr_expr>(atom)) {
+            // 字串常數 global 宣告：只在第一次使用時輸出定義。
+            if(ptr->name.rfind(".str.", 0) == 0 &&
+               !wyrm_globals::emitted_string_constants.contains(ptr->name)) {
+                for(const auto& sc : wyrm_globals::string_constants) {
+                    if(sc.name == ptr->name) {
+                        globals.push_back(fmt::format(
+                            "@{} = private unnamed_addr constant [{} x i8] c\"{}\"",
+                            sc.name, sc.bytes.size(), wyrm_globals::llvm_c_string(sc.bytes)
+                        ));
+                        wyrm_globals::emitted_string_constants.insert(sc.name);
+                        break;
+                    }
+                }
+            }
+            // 2026-12-25：全域／靜態變數宣告（external global 或 global + 初始值）。
+            // 函式符號沒有 is_variable，不會誤宣告成資料。
+            if(ptr->is_variable && !wyrm_globals::global_vars.contains(ptr->name)) {
+                std::string t = generate_type(ptr->type);
+                if(auto* pt = bimple::downcast<bimple::pointer>(ptr->type)) {
+                    t = generate_type(pt->target_type);
+                }
+                if(ptr->is_array_storage) {
+                    t = fmt::format("[{} x i8]", ptr->storage_size ? ptr->storage_size : 1);
+                }
+                std::string decl;
+                if(ptr->is_definition) {
+                    std::string init = ptr->has_initializer
+                        ? std::to_string(ptr->initializer)
+                        : std::string("zeroinitializer");
+                    decl = fmt::format("@{} = global {} {}", ptr->name, t, init);
+                } else {
+                    decl = fmt::format("@{} = external global {}", ptr->name, t);
+                }
+                wyrm_globals::global_vars.emplace(ptr->name, decl);
+            }
             return fmt::format("@{}", ptr->name);
+        } else if(auto* ptr = bimple::downcast<bimple::local_addr>(atom)) {
+            // 2026-12-25：自動儲存期區域變數，在函式入口 alloca 一次。
+            // 用位元組大小配置，才能容納區域陣列／結構（ptr->type->size 為位元組數）。
+            auto it = local_addrs.find(ptr->name);
+            if(it != local_addrs.end()) return it->second;
+            auto tmp = new_temp();
+            std::size_t sz = ptr->storage_size;
+            if(sz == 0) sz = 1;
+            allocas.push_back(fmt::format("{} = alloca i8, i64 {}, align 16", tmp, sz));
+            local_addrs.emplace(ptr->name, tmp);
+            return tmp;
         } else if(auto* ptr = bimple::downcast<bimple::integer_constant>(atom)) {
-            return std::to_string(ptr->value);
+            uint64_t v = ptr->value;
+            if(auto* it = bimple::downcast<bimple::integer>(ptr->type)) {
+                if(it->bits < 64) {
+                    v &= ((uint64_t(1) << it->bits) - 1);
+                }
+            }
+            return std::to_string(v);
         } else if(auto* ptr = bimple::downcast<bimple::real_constant>(atom)) {
             return ptr->to_string(); // FIXME
         } else {
@@ -71,37 +127,52 @@ public:
         }
     }
 
+    // 2026-12-25：建立 mem_ref 的位址，處理 TARGET_MEM_REF 的 index*step。
+    std::string generate_memref_addr(const bimple::mem_ref* m) {
+        std::vector<std::string> lines;
+        std::string off = generate_atom(m->offset);
+        auto add_index = [&](const std::unique_ptr<bimple::atom>& idx,
+                              const std::unique_ptr<bimple::atom>& step) {
+            if(!idx) return;
+            std::string s = generate_atom(idx);
+            if(step) {
+                auto t = new_temp();
+                lines.push_back(fmt::format("{} = mul i64 {}, {}", t, s, generate_atom(step)));
+                s = t;
+            }
+            auto t2 = new_temp();
+            lines.push_back(fmt::format("{} = add i64 {}, {}", t2, off, s));
+            off = t2;
+        };
+        add_index(m->index, m->step);
+        add_index(m->index2, m->step2);
+        auto addr = new_temp();
+        lines.push_back(fmt::format(
+            "{} = getelementptr inbounds i8, ptr {}, i64 {}",
+            addr, generate_atom(m->base), off
+        ));
+        std::string code;
+        for(const auto& line : lines) {
+            if(!code.empty()) code += "\n";
+            code += line;
+        }
+        return code;
+    }
+
     std::string generate_basic_assign(const bimple::unary_assignment* assignment) {
         ASSERT(assignment->op == bimple::operators::assign);
         // handle stores
         if(auto* l_mem = bimple::downcast<bimple::mem_ref>(assignment->lhs)) {
-            auto scaled = new_temp();
-            auto tmp = new_temp();
-            return join(
-                {
-                    fmt::format(
-                        "{} = udiv i64 {}, {}",
-                        scaled,
-                        // generate_type(memref->offset->type),
-                        generate_atom(l_mem->offset),
-                        assignment->lhs->type->size
-                    ),
-                    fmt::format(
-                        "{} = getelementptr inbounds {}, ptr {}, {} {}",
-                        tmp,
-                        generate_type(assignment->rhs->type),
-                        generate_atom(l_mem->base),
-                        "i64", // generate_type(l_mem->offset->type),
-                        scaled // generate_atom(l_mem->offset)
-                    ),
-                    fmt::format(
-                        "store {} {}, ptr {}",
-                        generate_type(assignment->rhs->type),
-                        generate_atom(assignment->rhs),
-                        tmp
-                    )
-                },
-                '\n'
+            auto addr_code = generate_memref_addr(l_mem);
+            // 最後一行設定的 temp 就是位址
+            auto pos = addr_code.rfind(" = getelementptr inbounds i8, ptr ");
+            auto addr_start = addr_code.rfind('%', pos) ;
+            auto addr = addr_code.substr(addr_start, addr_code.find(' ', addr_start) - addr_start);
+            return addr_code + "\n" + fmt::format(
+                "store {} {}, ptr {}",
+                generate_type(assignment->rhs->type),
+                generate_atom(assignment->rhs),
+                addr
             );
         }
         auto lhs = generate_atom(assignment->lhs);
@@ -147,6 +218,23 @@ public:
                 "{} = bitcast ptr {} to ptr",
                 lhs,
                 rhs
+            );
+        }
+        // 2026-12-25：GIMPLE 常見的 int <-> pointer 轉換（nop_expr）。
+        if(l_ptr && r_int) {
+            return fmt::format(
+                "{} = inttoptr {} {} to ptr",
+                lhs,
+                generate_type(assignment->rhs->type),
+                rhs
+            );
+        }
+        if(l_int && r_ptr) {
+            return fmt::format(
+                "{} = ptrtoint ptr {} to {}",
+                lhs,
+                rhs,
+                generate_type(assignment->lhs->type)
             );
         }
         // handle basic integer copy or conversion
@@ -214,39 +302,16 @@ public:
             case bimple::operators::mem_ref:
                 {
                     auto* memref = VERIFY(bimple::downcast<bimple::mem_ref>(assignment->rhs));
-                    // return fmt::format(
-                    //     "{} = load {}, ptr {}",
-                    //     generate_atom(assignment->lhs),
-                    //     generate_type(assignment->lhs->type),
-                    //     generate_atom(assignment->rhs)
-                    // );
-                    auto scaled = new_temp();
-                    auto tmp = new_temp();
-                    return join(
-                        {
-                            fmt::format(
-                                "{} = udiv i64 {}, {}",
-                                scaled,
-                                // generate_type(memref->offset->type),
-                                generate_atom(memref->offset),
-                                assignment->lhs->type->size
-                            ),
-                            fmt::format(
-                                "{} = getelementptr inbounds {}, ptr {}, {} {}",
-                                tmp,
-                                generate_type(assignment->lhs->type),
-                                generate_atom(memref->base),
-                                "i64", // generate_type(memref->offset->type),
-                                scaled // generate_atom(memref->offset)
-                            ),
-                            fmt::format(
-                                "{} = load {}, ptr {}",
-                                generate_atom(assignment->lhs),
-                                generate_type(assignment->lhs->type),
-                                tmp
-                            )
-                        },
-                        '\n'
+                    auto addr_code = generate_memref_addr(memref);
+                    auto pos = addr_code.rfind(" = getelementptr inbounds i8, ptr ");
+                    auto addr_start = addr_code.rfind('%', pos);
+                    auto addr = addr_code.substr(addr_start, addr_code.find(' ', addr_start) - addr_start);
+                    // 2026-12-25：MEM_REF 的 offset 是以位元組計，不可再除以元素大小。
+                    return addr_code + "\n" + fmt::format(
+                        "{} = load {}, ptr {}",
+                        generate_atom(assignment->lhs),
+                        generate_type(assignment->lhs->type),
+                        addr
                     );
                 }
             case bimple::operators::bit_not:
@@ -521,6 +586,14 @@ public:
         }
     }
 
+    std::string pointer_operand(const std::unique_ptr<bimple::atom>& atom) {
+        if(auto* ic = bimple::downcast<bimple::integer_constant>(atom)) {
+            if(ic->value == 0) return "null";
+            return fmt::format("inttoptr (i64 {} to ptr)", ic->value);
+        }
+        return generate_atom(atom);
+    }
+
     std::string generate_cond(const bimple::cond* cond) {
         ASSERT(!cond_temps.contains(cond));
         auto tmp = new_temp();
@@ -528,7 +601,25 @@ public:
         auto lhs = generate_atom(cond->lhs);
         auto rhs = generate_atom(cond->rhs);
         ASSERT(*cond->lhs->type == *cond->rhs->type);
-        if(cond->lhs->type->tag == bimple::type_tag::integer) {
+        if(cond->lhs->type->tag == bimple::type_tag::pointer) {
+            std::string pred;
+            switch(cond->op) {
+                case bimple::operators::eq: pred = "eq"; break;
+                case bimple::operators::neq: pred = "ne"; break;
+                case bimple::operators::lt: pred = "ult"; break;
+                case bimple::operators::gt: pred = "ugt"; break;
+                case bimple::operators::lteq: pred = "ule"; break;
+                case bimple::operators::gteq: pred = "uge"; break;
+                default: VERIFY(false, "Unhandled pointer comparison", cond->op); __builtin_unreachable();
+            }
+            return fmt::format(
+                "{} = icmp {} ptr {}, {}",
+                tmp,
+                pred,
+                lhs,
+                pointer_operand(cond->rhs)
+            );
+        } else if(cond->lhs->type->tag == bimple::type_tag::integer) {
             return fmt::format(
                 "{} = icmp {} {} {}, {}",
                 tmp,
@@ -564,7 +655,7 @@ public:
                 return fmt::format(
                     "ret {} {}",
                     generate_type(ptr->value->type),
-                    llvm_name(ptr->value->name)
+                    generate_atom(ptr->value)
                 );
             } else {
                 return "ret void";
@@ -572,23 +663,48 @@ public:
         } else if(auto* ptr = bimple::downcast<bimple::call>(statement)) {
             // FIXME libassert issue due to a pragma when this was inlined...?
             auto* fnptr = VERIFY(bimple::downcast<bimple::pointer>(ptr->fn->type));
+            auto* ftype = VERIFY(bimple::downcast<bimple::function_type>(fnptr->target_type));
+            auto args = format_list(
+                ptr->args,
+                [this] (const std::unique_ptr<bimple::atom>& arg) {
+                    return fmt::format("{} noundef {}", generate_type(arg->type), generate_atom(arg));
+                }
+            );
+            // 2026-12-25：LLVM IR 需要外部函式宣告（如 printf）。
+            // 先記錄，PLUGIN_FINISH_UNIT 時排除本模組已定義的函式再輸出。
+            if(auto* fn_addr = bimple::downcast<bimple::addr_expr>(ptr->fn)) {
+                if(fn_addr->name.rfind(".str.", 0) != 0) {
+                    std::string param_types = format_list(
+                        ftype->args,
+                        [this] (const std::unique_ptr<bimple::type>& arg) {
+                            return generate_type(arg);
+                        }
+                    );
+                    if(ftype->varargs) {
+                        if(!param_types.empty()) param_types += ", ";
+                        param_types += "...";
+                    }
+                    std::string rtype = generate_type(ftype->return_type);
+                    wyrm_globals::external_decls.emplace(
+                        fn_addr->name,
+                        fmt::format("declare {} @{}({})", rtype, fn_addr->name, param_types)
+                    );
+                }
+            }
+            if(!ptr->lhs || bimple::downcast<bimple::void_type>(ftype->return_type)) {
+                return fmt::format(
+                    "call {} {}({})",
+                    generate_type(ftype->return_type),
+                    generate_atom(ptr->fn),
+                    args
+                );
+            }
             return fmt::format(
                 "{} = call noundef {} {}({})",
                 generate_atom(ptr->lhs),
-                generate_type(
-                    VERIFY(
-                        bimple::downcast<bimple::function_type>(
-                            fnptr->target_type
-                        )
-                    )->return_type
-                ),
+                generate_type(ftype->return_type),
                 generate_atom(ptr->fn),
-                format_list(
-                    ptr->args,
-                    [this] (const std::unique_ptr<bimple::atom>& arg) {
-                        return fmt::format("{} noundef {}", generate_type(arg->type), generate_atom(arg));
-                    }
-                )
+                args
             );
         } else {
             VERIFY(false, "Unhandled statement", statement->tag);
@@ -603,12 +719,11 @@ public:
             generate_type(phi.result.type),
             format_list(
                 phi.values,
-                [this, &phi] (const std::pair<int, bimple::variable>& pair) {
-                    const auto& [src, var] = pair;
-                    ASSERT(*phi.result.type == *var.type);
+                [this, &phi] (const std::pair<int, std::unique_ptr<bimple::atom>>& pair) {
+                    const auto& [src, val] = pair;
                     return fmt::format(
                         "[ {}, %{} ]",
-                        llvm_name(var.name),
+                        generate_atom(val),
                         llvm_bb(src)
                     );
                 }
@@ -664,18 +779,22 @@ public:
     // }
 
     std::string generate(const bimple::function& fn) {
-        std::string code;
-        code += fmt::format("define noundef {} @{}(", generate_type(fn.return_type), fn.identifier);
+        std::string sig;
+        // 2026-12-25：void 回傳不可帶 noundef（LLVM 不接受 noundef void）。
+        if(bimple::downcast<bimple::void_type>(fn.return_type)) {
+            sig += fmt::format("define void @{}(", fn.identifier);
+        } else {
+            sig += fmt::format("define noundef {} @{}(", generate_type(fn.return_type), fn.identifier);
+        }
         // generate function arguments
         for(const auto& arg : fn.args) {
             const auto& [name, type] = arg;
-            code += fmt::format("{} noundef {}", generate_type(type), llvm_name(name));
-            if(&arg != &fn.args.back()) code += fmt::format(", ");
+            sig += fmt::format("{} noundef {}", generate_type(type), llvm_name(name));
+            if(&arg != &fn.args.back()) sig += fmt::format(", ");
         }
-        code += fmt::format(") {{\n");
+        sig += fmt::format(") {{\n");
         // function body
-        // for(const auto& index : topological_sort(fn.basic_blocks)) {
-        // for(const auto& index : fn.topological) {
+        std::string code;
         for(const auto& bb : fn.basic_blocks) {
             if(bb.index == 1) continue; // TODO
             code += fmt::format("{}:\n", llvm_bb(bb.index));
@@ -689,8 +808,28 @@ public:
             if(bb.successors[0] == 1) continue; // TODO: Hacky
             code += indent(generate_terminator(bb), 4, ' ') + "\n";
         }
-        code += fmt::format("}}\n");
-        return code;
+        // 2026-12-25：allocas 在生成述句時才被發現，全部產生後插入 entry block 開頭。
+        if(!allocas.empty()) {
+            std::string alloca_code;
+            for(const auto& a : allocas) {
+                alloca_code += indent(a, 4, ' ') + "\n";
+            }
+            auto nl = code.find('\n');
+            if(nl == std::string::npos) {
+                code = alloca_code + code;
+            } else {
+                code.insert(nl + 1, alloca_code);
+            }
+        }
+        std::string prefix;
+        for(const auto& g : globals) {
+            prefix += g;
+            prefix += "\n";
+        }
+        globals.clear();
+        allocas.clear();
+        local_addrs.clear();
+        return prefix + sig + code + fmt::format("}}\n");
     }
 private:
     // Note: Including %
