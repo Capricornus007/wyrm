@@ -52,11 +52,30 @@ LD_LIBRARY_PATH="$WYRM_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_LIBRARY_PATH
 GCC_BIN="${GCC_CC:-gcc}"
 
+# 2026-12-25：組譯檔（.S／.s）沒有 GIMPLE，直接交給 GCC 組譯。
+# 另外 32／16 位元編譯單元（arch/x86/entry/vdso/vdso32 的 -m32、
+# arch/x86/realmode/rm 的 -m16）：Wyrm 目前固定輸出 x86_64 target triple，
+# 而且 32 位元物件的資料模型／呼叫慣例與 64 位元不同，直接交給 GCC 編譯。
+for a in "${USER_ARGS[@]}"; do
+    case "$a" in
+        *.S|*.s|-m16|-m32)
+            exec "$GCC_BIN" "${USER_ARGS[@]}" -o "$OUT"
+            ;;
+    esac
+done
+
 # 分離只給 GCC 與只給 clang 的旗標
 GCC_ARGS=()
 CLANG_ARGS=()
 COMPILE_ONLY=0
+SKIP_CLANG=0
 for a in "${USER_ARGS[@]}"; do
+    if [ "$SKIP_CLANG" = 1 ]; then
+        # 例如 -include 的檔名：只給 GCC。
+        GCC_ARGS+=("$a")
+        SKIP_CLANG=0
+        continue
+    fi
     case "$a" in
         -c) COMPILE_ONLY=1; GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
         -flto|-flto=*|-fno-lto|-fuse-linker-plugin|-fno-fat-lto-objects|-ffat-lto-objects|-fplugin=*)
@@ -67,10 +86,73 @@ for a in "${USER_ARGS[@]}"; do
         # 不能讓 clang 再編一次原始碼（會 duplicate symbol main）。
         *.c|*.cc|*.cpp|*.cxx|*.C|*.m|*.mm)
             GCC_ARGS+=("$a") ;;
+        # 前置處理／相依檔／警告選項只給 GCC：Wyrm 已經從 GIMPLE 產生 LLVM IR，
+        # clang 只需要負責 LLVM IR → 機器碼的程式碼產生選項；把 C 前端的選項
+        # 傳給 clang 會得到 -Wunused-command-line-argument（核心帶 -Werror 會失敗）。
+        -include|-imacros|-I|-isystem|-idirafter|-D|-U|-MF|-MT|-MQ)
+            GCC_ARGS+=("$a"); SKIP_CLANG=1 ;;
+        -W*|-w|-I*|-isystem*|-idirafter*|-D*|-U*|-MMD|-MD|-MP|-MF*|-MT*|-MQ*|-Wp,*)
+            GCC_ARGS+=("$a") ;;
+        -fdiagnostics-*|-fconserve-stack|-fivopts|-falign-jumps=*|-falign-loops=*|\
+        -fno-allow-store-data-races|-fzero-init-padding-bits=*|-fmin-function-alignment=*|\
+        -mskip-rax-setup|-fshort-wchar|-funsigned-char|-fms-extensions|-ffreestanding|\
+        -fno-builtin-wcslen|-fno-stack-check|-falign-functions=*)
+            GCC_ARGS+=("$a") ;;
+        # GCC 專有、clang 不接受的選項：只給 GCC。
+        -mpreferred-stack-boundary=*)
+            # GCC 的 -mpreferred-stack-boundary=N 是 2^N，clang 用位元組數。
+            GCC_ARGS+=("$a")
+            b=${a#*=}
+            CLANG_ARGS+=("-mstack-alignment=$((1 << b))") ;;
+        -mindirect-branch=thunk-extern)
+            GCC_ARGS+=("$a"); CLANG_ARGS+=("-mretpoline-external-thunk") ;;
+        -mindirect-branch=thunk-inline)
+            GCC_ARGS+=("$a"); CLANG_ARGS+=("-mretpoline") ;;
+        -mindirect-branch=*|-mindirect-branch-register)
+            GCC_ARGS+=("$a") ;;
+        -fno-allow-store-data-races|-fzero-init-padding-bits=*|-fdiagnostics-show-context=*|\
+        -fmin-function-alignment=*|-fconserve-stack|-fivopts|-falign-jumps=*|-falign-loops=*|\
+        -finline-stringops=*|-fno-inline-stringops=*|-fno-gcse|\
+        -mskip-rax-setup)
+            GCC_ARGS+=("$a") ;;
         *)
             GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
     esac
 done
+
+# 2026-12-25：clang 直接讀 .ll 時不會把 -fcf-protection=branch 與
+# -fpatchable-function-entry=N,M 轉成 LLVM IR 的 module flag／函式屬性，
+# 必須由 plugin 自己輸出。這裡把命令列旗標轉給 plugin。
+CF_PROTECTION_BRANCH=0
+PATCHABLE_FUNCTION_ENTRY=""
+for a in "${USER_ARGS[@]}"; do
+    case "$a" in
+        -fcf-protection=none)
+            CF_PROTECTION_BRANCH=0 ;;
+        -fcf-protection=branch|-fcf-protection=full|-fcf-protection)
+            CF_PROTECTION_BRANCH=1 ;;
+        -fpatchable-function-entry=*)
+            PATCHABLE_FUNCTION_ENTRY="${a#*=}" ;;
+        -fno-patchable-function-entry)
+            PATCHABLE_FUNCTION_ENTRY="" ;;
+    esac
+done
+export WYRM_CF_PROTECTION_BRANCH="$CF_PROTECTION_BRANCH"
+export WYRM_PATCHABLE_FUNCTION_ENTRY="$PATCHABLE_FUNCTION_ENTRY"
+
+# 2026-12-25：GCC 17 會把 sprintf(buf, "%lu", x)（值是執行期值）改寫成
+# libgcc 的 __gcc_ultoa／__gcc_ltoa 呼叫（-param=sprintf-fold-ltoa，預設 1）。
+# 核心不連結 libgcc，且 LLVM 沒有這兩個符號；在 GCC 17 以上關掉這個改寫，
+# 讓 sprintf 照常保留為可連結的呼叫（與 GCC 16 之前的行為相同）。
+GCC_MAJOR=$("$GCC_BIN" -dumpversion 2>/dev/null | cut -d. -f1)
+case "$GCC_MAJOR" in
+    ""|*[!0-9]*) ;;
+    *)
+        if [ "$GCC_MAJOR" -ge 17 ]; then
+            GCC_ARGS+=("--param=sprintf-fold-ltoa=0")
+        fi
+        ;;
+esac
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/wyrm-lto.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
@@ -87,7 +169,7 @@ if [ "$COMPILE_ONLY" = 1 ]; then
     if [ "$EMIT_ONLY" = 1 ]; then
         cp "$IR" "$OUT"; echo "wyrm-lto: 已輸出 LLVM IR → $OUT" >&2; exit 0
     fi
-    "$CLANG" -fuse-ld=lld "${CLANG_ARGS[@]}" "$IR" -o "$OUT"
+    "$CLANG" "${CLANG_ARGS[@]}" "$IR" -o "$OUT"
     echo "wyrm-lto: clang+lld 完成 → $OUT" >&2
     exit 0
 fi

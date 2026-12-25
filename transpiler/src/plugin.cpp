@@ -11,6 +11,7 @@
 #include <attribs.h>
 #include <value-range.h>
 #include <opts.h>
+#include <options.h>
 #include <except.h>
 #include <gimple-ssa.h>
 #include <tree-dfa.h>
@@ -51,6 +52,30 @@ using namespace std::string_literals;
 
 // assertion for gcc
 int plugin_is_GPL_compatible;
+
+// 2026-12-25：把檔案範圍 asm（例如核心 EXPORT_SYMBOL 的 .export_symbol）
+// 從 symtab 取出。GCC 會在 output_in_order() 之後清掉 asm 節點，因此必須在
+// IPA pass 結束的回呼就先收集，不能等到 PLUGIN_FINISH_UNIT。
+static void collect_toplevel_asm() {
+    if(!symtab) return;
+    for(asm_node* an = symtab->first_asm_symbol(); an;
+        an = static_cast<asm_node*>(an->next)) {
+        tree asm_str = an->asm_str;
+        if(asm_str && TREE_CODE(asm_str) == ADDR_EXPR) {
+            asm_str = TREE_OPERAND(asm_str, 0);
+        }
+        if(asm_str && TREE_CODE(asm_str) == STRING_CST) {
+            std::string text(
+                TREE_STRING_POINTER(asm_str),
+                TREE_STRING_LENGTH(asm_str)
+            );
+            while(!text.empty() && text.back() == '\0') text.pop_back();
+            if(!text.empty()) {
+                wyrm_globals::module_asms.push_back(std::move(text));
+            }
+        }
+    }
+}
 
 // learned how to create a pass from https://stackoverflow.com/questions/25626124/how-to-register-a-gimple-pass
 static const struct pass_data llvm_transpilation_pass_data = {
@@ -107,6 +132,9 @@ public:
         if(verbose) {
             std::cerr<<x;
         }
+        if(function.is_used) {
+            wyrm_globals::compiler_used.insert(function.identifier);
+        }
         wyrm_globals::defined_functions.insert(function.identifier);
         wyrm_globals::function_defs.push_back(x);
         if(verbose) {
@@ -118,6 +146,24 @@ public:
 };
 
 int plugin_init(struct plugin_name_args* plugin_info, struct plugin_gcc_version* version) {
+    // 2026-12-25：非 PIC（核心 -fno-PIE -mcmodel=kernel）時標記 dso_local，
+    // 與 clang 一致，也讓 inline asm 的 "i" constraint 接受符號位址。
+    wyrm_globals::dso_local = (global_options.x_flag_pic == 0);
+    // wyrm-lto 會把命令列的 -fcf-protection=branch 與
+    // -fpatchable-function-entry=N,M 轉成環境變數；clang 對 .ll 輸入不會自動加這些 IR 屬性。
+    if(const char* v = std::getenv("WYRM_CF_PROTECTION_BRANCH")) {
+        wyrm_globals::cf_protection_branch = std::atoi(v) != 0;
+    }
+    if(const char* v = std::getenv("WYRM_PATCHABLE_FUNCTION_ENTRY"); v && *v) {
+        char* end = nullptr;
+        long n = std::strtol(v, &end, 10);
+        long m = (end && *end == ',') ? std::strtol(end + 1, nullptr, 10) : 0;
+        if(n < 0) n = 0;
+        if(m < 0) m = 0;
+        if(m > n) m = 0;
+        wyrm_globals::patchable_function_entry = static_cast<int>(n - m);
+        wyrm_globals::patchable_function_prefix = static_cast<int>(m);
+    }
     // We check the current gcc loading this plugin against the gcc we used to
     // created this plugin
     if(!plugin_default_version_check (version, &gcc_version)) {
@@ -156,10 +202,38 @@ int plugin_init(struct plugin_name_args* plugin_info, struct plugin_gcc_version*
         fprintf(stderr, "WYRM_PLUGIN_INIT pid=%d in_lto_p=%d\n", (int)getpid(), (int)in_lto_p);
     }
 
+    // 2026-12-25：output_in_order() 會清掉 toplevel asm 節點，必須在
+    // IPA pass 結束時（clear_asm_symbols 之前）就先收集。
+    register_callback(
+        plugin_name,
+        PLUGIN_ALL_IPA_PASSES_END,
+        [](void* /*gcc_data*/, void* /*user_data*/) {
+            collect_toplevel_asm();
+        },
+        nullptr
+    );
     register_callback(
         plugin_name,
         PLUGIN_FINISH_UNIT,
         [](void* /*gcc_data*/, void* /*user_data*/) {
+            // 2026-12-25：LTO 模式下 cc1 階段不輸出 IR（由 lto1 的 pass 統一輸出），
+            // 否則每個 cc1 都會把全域變數寫進同一個檔案。
+            if(std::getenv("WYRM_LTO_ONLY") && !in_lto_p) {
+                return;
+            }
+            // 2026-12-25：補上未被任何函式引用的全域／靜態變數定義。
+            simple_gimple_to_bimple_converter converter;
+            llvm_codegen codegen;
+            for(auto& g : converter.generate_globals()) {
+                codegen.declare_global(g);
+            }
+            for(auto& a : converter.generate_aliases()) {
+                codegen.declare_alias(a.name, a.target, a.type, a.is_function);
+            }
+            // 若 IPA 回呼沒有先收集到（例如未跑 IPA 的呼叫情境），再試一次。
+            if(wyrm_globals::module_asms.empty()) {
+                collect_toplevel_asm();
+            }
             wyrm_globals::flush_module();
         },
         nullptr
