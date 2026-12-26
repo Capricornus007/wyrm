@@ -2488,33 +2488,76 @@ public:
     // 屬性。LTO 時 amdgpu display 的 FPU 編譯單元（-msse -msse2 -mhard-float）
     // 與一般核心程式碼（-mno-sse -mno-sse2 -mno-80387）會合併在同一個 LLVM
     // module；模組層 clang 旗標固定是核心基準（無 SSE／MMX／x87），因此要把
-    // 個別函式啟用的 ISA 寫成 "target-features"="+sse,+sse2,+x87"，否則 FP 運算
-    // 會被 clang 降成核心不提供的 libgcc 軟體浮點函式（__adddf3 等）。
+    // 個別函式啟用的 ISA 寫進 target-features，否則 FP 運算會被 clang 降成
+    // 核心不提供的 libgcc 軟體浮點函式（__adddf3 等）。
+    // 但 LLVM IR 的 "target-features" 函式屬性會覆蓋整個特徵集合（不是疊加在
+    // 模組層旗標上）：只輸出正的 FPU 特徵會把 clang 模組層已設定好的 retpoline
+    // 特徵（+retpoline-external-thunk 等）與 x86-64 基準特徵
+    // （+cmov,+cx8,+fxsr）一併蓋掉，導致 FPU 函式內的 indirect call 沒有
+    // __x86_indirect_thunk_*（objtool 報
+    // "indirect call found in MITIGATION_RETPOLINE build"）。
+    // 因此對需要非基準特徵的函式輸出完整字串：基準特徵、依
+    // -mindirect-branch 決定的 retpoline 特徵，以及所有 ISA 特徵明確 +/-。
+    // 注意不要輸出 3dnow：clang 24 會警告
+    // "'-3dnow' is not a recognized feature for this target"。
     static std::string function_target_features(tree decl) {
         cl_target_option* to = target_opts_for_fn(decl);
         if(!to) return "";
         const HOST_WIDE_INT isa = to->x_ix86_isa_flags;
         const HOST_WIDE_INT tf = to->x_target_flags;
-        std::string features;
+        const bool sse = (isa & OPTION_MASK_ISA_SSE) != 0;
+        const bool sse2 = (isa & OPTION_MASK_ISA_SSE2) != 0;
+        const bool sse3 = (isa & OPTION_MASK_ISA_SSE3) != 0;
+        const bool ssse3 = (isa & OPTION_MASK_ISA_SSSE3) != 0;
+        const bool sse4_1 = (isa & OPTION_MASK_ISA_SSE4_1) != 0;
+        const bool sse4_2 = (isa & OPTION_MASK_ISA_SSE4_2) != 0;
+        const bool sse4a = (isa & OPTION_MASK_ISA_SSE4A) != 0;
+        const bool avx = (isa & OPTION_MASK_ISA_AVX) != 0;
+        const bool avx2 = (isa & OPTION_MASK_ISA_AVX2) != 0;
+        const bool avx512f = (isa & OPTION_MASK_ISA_AVX512F) != 0;
+        const bool mmx = (isa & OPTION_MASK_ISA_MMX) != 0;
+        const bool x87 = (tf & MASK_80387) != 0;
+        // 模組層固定使用核心基準（-mno-sse -mno-sse2 ... -mno-80387）：
+        // 沒有啟用任何非基準特徵時不輸出屬性，直接繼承模組層設定。
+        if(!(sse || sse2 || sse3 || ssse3 || sse4_1 || sse4_2 || sse4a ||
+             avx || avx2 || avx512f || mmx || x87)) {
+            return "";
+        }
+        std::string features = "+cmov,+cx8,+fxsr";
         auto add = [&](bool enabled, const char* name) {
-            if(enabled) {
-                if(!features.empty()) features += ",";
-                features += "+";
-                features += name;
-            }
+            features += ",";
+            features += enabled ? "+" : "-";
+            features += name;
         };
-        add((isa & OPTION_MASK_ISA_SSE) != 0, "sse");
-        add((isa & OPTION_MASK_ISA_SSE2) != 0, "sse2");
-        add((isa & OPTION_MASK_ISA_SSE3) != 0, "sse3");
-        add((isa & OPTION_MASK_ISA_SSSE3) != 0, "ssse3");
-        add((isa & OPTION_MASK_ISA_SSE4_1) != 0, "sse4.1");
-        add((isa & OPTION_MASK_ISA_SSE4_2) != 0, "sse4.2");
-        add((isa & OPTION_MASK_ISA_SSE4A) != 0, "sse4a");
-        add((isa & OPTION_MASK_ISA_AVX) != 0, "avx");
-        add((isa & OPTION_MASK_ISA_AVX2) != 0, "avx2");
-        add((isa & OPTION_MASK_ISA_AVX512F) != 0, "avx512f");
-        add((isa & OPTION_MASK_ISA_MMX) != 0, "mmx");
-        add((tf & MASK_80387) != 0, "x87");
+        add(sse, "sse");
+        add(sse2, "sse2");
+        add(sse3, "sse3");
+        add(ssse3, "ssse3");
+        add(sse4_1, "sse4.1");
+        add(sse4_2, "sse4.2");
+        add(sse4a, "sse4a");
+        add(avx, "avx");
+        add(avx2, "avx2");
+        add(avx512f, "avx512f");
+        add(mmx, "mmx");
+        add(x87, "x87");
+        switch(global_options.x_ix86_indirect_branch) {
+            case indirect_branch_thunk_extern:
+                features += ",+retpoline-external-thunk"
+                            ",+retpoline-indirect-branches"
+                            ",+retpoline-indirect-calls";
+                break;
+            case indirect_branch_thunk:
+            case indirect_branch_thunk_inline:
+                features += ",+retpoline-indirect-branches"
+                            ",+retpoline-indirect-calls";
+                break;
+            default:
+                features += ",-retpoline-external-thunk"
+                            ",-retpoline-indirect-branches"
+                            ",-retpoline-indirect-calls";
+                break;
+        }
         return features;
     }
 
