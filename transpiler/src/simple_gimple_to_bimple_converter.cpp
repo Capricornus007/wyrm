@@ -2395,6 +2395,12 @@ public:
             edge e;
             edge_iterator ei;
             FOR_EACH_EDGE(e, ei, bb->succs) {
+                // EDGE_ABNORMAL（setjmp／computed goto／例外）不是 LLVM 的條件分支：
+                // 若把 abnormal dispatcher 也算進 successors，setjmp 所在的區塊會變成
+                // 「兩個後繼但最後述句不是 cond」，generate_terminator 就會 VERIFY 失敗
+                // （GCC 16 LTO 編 ZFS lua/ldo.c 的 luaD_rawrunprotected 時實錘）。
+                // computed goto 的間接分支目標已由上方 indirect_goto 單獨收集，不受影響。
+                if(e->flags & EDGE_ABNORMAL) continue;
                 bbb.successors.push_back(e->dest->index);
             }
         }
