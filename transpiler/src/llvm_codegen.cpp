@@ -3184,15 +3184,28 @@ public:
     std::string translate_asm_template(const bimple::asm_stmt* a) {
         const std::string& tpl = a->template_str;
         std::unordered_map<std::string, std::string> names;
+        std::unordered_map<size_t, std::string> constraints;
         size_t idx = 0;
         for(const auto& o : a->outputs) {
             if(!o.name.empty()) names.emplace(o.name, std::to_string(idx));
+            constraints[idx] = o.constraint;
             idx++;
         }
         for(const auto& in : a->inputs) {
             if(!in.name.empty()) names.emplace(in.name, std::to_string(idx));
+            constraints[idx] = in.constraint;
             idx++;
         }
+        auto is_mask_operand = [&](const std::string& num) -> bool {
+            size_t n = 0;
+            for(char ch : num) n = n * 10 + size_t(ch - '0');
+            auto it = constraints.find(n);
+            // GCC 16 的 AVX-512 intrinsic 展開會產生 %k1 形式的 opmask
+            // 運算元（constraint "k"／"Yk"）。LLVM 的 ${1:k} 是 SImode 暫存器
+            // 修飾子，不能用在 opmask 上；對 k／Yk 約束的運算元直接輸出 $N，
+            // LLVM 會依 k／^Yk 約束印出 %k1（在 {%...} 內則成 {%k1}）。
+            return it != constraints.end() && it->second.find('k') != std::string::npos;
+        };
         std::string out;
         for(size_t i = 0; i < tpl.size(); i++) {
             char c = tpl[i];
@@ -3255,7 +3268,7 @@ public:
                         out += '%';
                         continue;
                     }
-                    if(mod.empty()) {
+                    if(mod.empty() || (mod == "k" && is_mask_operand(num))) {
                         if(num.size() == 1) out += "$" + num;
                         else out += "${" + num + "}";
                     } else {
