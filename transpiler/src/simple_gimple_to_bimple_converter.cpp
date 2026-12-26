@@ -1969,6 +1969,13 @@ public:
                     false
                 );
             }
+            if(ifn == IFN_ABNORMAL_DISPATCHER) {
+                // GCC 於 CFG 建構時插入 .ABNORMAL_DISPATCHER 匯聚所有 abnormal edge
+                // （setjmp／computed goto／例外）；GCC 自身的 expand_ABNORMAL_DISPATCHER
+                // 是空實作，只作 CFG 標記，不產生任何程式碼，故 LLVM IR 無需輸出語句。
+                // GCC 16 的 LTO 會在 ZFS lua/ldo.c 的 luaD_rawrunprotected 留下此呼叫。
+                return nullptr;
+            }
             VERIFY(false, "GIMPLE internal function call 尚未支援",
                    internal_fn_name(ifn));
         }
