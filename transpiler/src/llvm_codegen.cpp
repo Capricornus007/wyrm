@@ -3206,10 +3206,32 @@ public:
             // LLVM 會依 k／^Yk 約束印出 %k1（在 {%...} 內則成 {%k1}）。
             return it != constraints.end() && it->second.find('k') != std::string::npos;
         };
+        // GCC 16 的 AVX-512 內建展開會把 opmask 寫成 ${N:k} 或 %kN；
+        // 兩者對 LLVM 都必須變成 $N（由 k／^Yk 約束印出 %k1）。
+        bool avx512_tpl = tpl.find("zmm") != std::string::npos ||
+                          tpl.find("vpcmp") != std::string::npos ||
+                          tpl.find("{%") != std::string::npos;
         std::string out;
         for(size_t i = 0; i < tpl.size(); i++) {
             char c = tpl[i];
             if(c == '$') {
+                if(i + 1 < tpl.size() && tpl[i + 1] == '{') {
+                    size_t close = tpl.find('}', i + 2);
+                    if(close != std::string::npos) {
+                        std::string inner = tpl.substr(i + 2, close - (i + 2));
+                        auto colon = inner.find(":k");
+                        if(colon != std::string::npos && colon > 0) {
+                            std::string num = inner.substr(0, colon);
+                            bool digits = true;
+                            for(char ch : num) if(ch < '0' || ch > '9') digits = false;
+                            if(digits) {
+                                out += (num.size() == 1) ? "$" + num : "${" + num + "}";
+                                i = close;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 out += "$$";
             } else if(c == '%') {
                 VERIFY(i + 1 < tpl.size(), "asm 模板以單獨的 % 結尾");
@@ -3268,7 +3290,7 @@ public:
                         out += '%';
                         continue;
                     }
-                    if(mod.empty() || (mod == "k" && is_mask_operand(num))) {
+                    if(mod.empty() || (mod == "k" && (is_mask_operand(num) || avx512_tpl))) {
                         if(num.size() == 1) out += "$" + num;
                         else out += "${" + num + "}";
                     } else {
