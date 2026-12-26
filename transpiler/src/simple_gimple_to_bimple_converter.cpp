@@ -10,6 +10,7 @@
 #include <attribs.h>
 #include <value-range.h>
 #include <opts.h>
+#include <options.h>
 #include <except.h>
 #include <gimple-ssa.h>
 #include <tree-dfa.h>
@@ -987,6 +988,14 @@ public:
                     TREE_CODE(type) != RECORD_TYPE, type_size(type), false
                 );
             case ENUMERAL_TYPE:
+                // 2026-12-25：LTO 串流時可能遇到只宣告、未定義的 enum（例如
+                // 函式型別的參數是指向不完整 enum 的指標）。LLVM opaque pointer
+                // 只需要 ptr，這裡建立不完整整數型別；真要做為值使用時 codegen
+                // 會明確拒絕。
+                if(TYPE_SIZE(type) == NULL_TREE ||
+                   TREE_CODE(TYPE_SIZE(type)) != INTEGER_CST) {
+                    return std::make_unique<bimple::integer>(0, false, 0, false, true);
+                }
                 return std::make_unique<bimple::integer>(
                     unsigned(TYPE_PRECISION(type)), !!TYPE_UNSIGNED(type), type_size(type)
                 );
@@ -1206,6 +1215,33 @@ public:
                 return make_array_ref(node);
             case COMPONENT_REF:
                 return make_component_atom(node);
+            case VIEW_CONVERT_EXPR: {
+                // 2026-12-25：呼叫參數等非指定位置可能直接出現
+                // `__VIEW_CONVERT <union kid_t>(new->uid)`（同大小位元重新解讀）。
+                // 以 atom 保留，由 codegen 在述句前產生 freeze／bitcast 暫存值。
+                return std::make_unique<bimple::view_convert_expr>(
+                    generate_atom(TREE_OPERAND(node, 0)),
+                    generate_type(TREE_TYPE(node))
+                );
+            }
+            case BIT_FIELD_REF: {
+                // 2026-12-25：BIT_FIELD_REF 出現在非指定位置（例如包在
+                // VIEW_CONVERT_EXPR 或呼叫參數中）。以 atom 保留運算，
+                // 由 codegen 在述句前擷取位元欄位。
+                tree src = TREE_OPERAND(node, 0);
+                tree size_t = TREE_OPERAND(node, 1);
+                tree off_t = TREE_OPERAND(node, 2);
+                VERIFY(size_t && TREE_CODE(size_t) == INTEGER_CST,
+                       "BIT_FIELD_REF 缺少寬度常數");
+                VERIFY(off_t && TREE_CODE(off_t) == INTEGER_CST,
+                       "BIT_FIELD_REF 缺少位移常數");
+                uint64_t nbits = static_cast<uint64_t>(TREE_INT_CST_LOW(size_t));
+                uint64_t boff = static_cast<uint64_t>(TREE_INT_CST_LOW(off_t));
+                VERIFY(nbits > 0 && nbits <= 128, "BIT_FIELD_REF 寬度不支援", nbits);
+                return std::make_unique<bimple::bit_field_ref>(
+                    generate_atom(src), boff, nbits, generate_type(TREE_TYPE(node))
+                );
+            }
             case MEM_REF:
                 return std::make_unique<bimple::mem_ref>(
                     generate_atom(TREE_OPERAND(node, 0)),
@@ -1387,6 +1423,59 @@ public:
         tree_code code = gimple_assign_rhs_code(statement);
         tree lhs = gimple_assign_lhs(statement);
         tree rhs = gimple_assign_rhs1(statement);
+        if(lhs && TREE_CODE(lhs) == BIT_FIELD_REF) {
+            // 2026-12-25：左值是 BIT_FIELD_REF 的指定。whole-program LTO 會把
+            // 聚合參數的欄位寫回表示成
+            // `__BIT_FIELD_REF <unsigned char>(optval, 8, 64) = _204`。
+            // 轉成對基底記憶體位置的位元欄位指定（bimple::mem_ref is_bitfield）。
+            tree size_t = TREE_OPERAND(lhs, 1);
+            tree off_t = TREE_OPERAND(lhs, 2);
+            VERIFY(size_t && TREE_CODE(size_t) == INTEGER_CST,
+                   "BIT_FIELD_REF 左值缺少寬度常數");
+            VERIFY(off_t && TREE_CODE(off_t) == INTEGER_CST,
+                   "BIT_FIELD_REF 左值缺少位移常數");
+            uint64_t nbits = static_cast<uint64_t>(TREE_INT_CST_LOW(size_t));
+            uint64_t boff = static_cast<uint64_t>(TREE_INT_CST_LOW(off_t));
+            VERIFY(nbits > 0 && nbits <= 64, "BIT_FIELD_REF 左值寬度不支援", nbits);
+            auto dst = generate_atom(TREE_OPERAND(lhs, 0));
+            auto* dst_mem = bimple::downcast<bimple::mem_ref>(dst);
+            VERIFY(dst_mem != nullptr,
+                   "BIT_FIELD_REF 左值的基底不是記憶體位置",
+                   get_tree_code_name(TREE_CODE(TREE_OPERAND(lhs, 0))));
+            uint64_t byte_off = boff / 8;
+            uint64_t bit_in_byte = boff % 8;
+            uint64_t storage_bits = 8;
+            while(storage_bits < bit_in_byte + nbits) storage_bits *= 2;
+            VERIFY(storage_bits <= 64, "BIT_FIELD_REF 左值承載寬度超過 64 位元", storage_bits);
+            if(auto* off_c = bimple::downcast<bimple::integer_constant>(dst_mem->offset.get())) {
+                off_c->value += byte_off;
+            } else {
+                auto src_tree = TREE_OPERAND(lhs, 0);
+                auto ptr_type = std::make_unique<bimple::pointer>(
+                    generate_type(TREE_TYPE(src_tree)), 64
+                );
+                auto po = std::make_unique<bimple::pointer_offset>(
+                    std::move(dst_mem->base), std::move(dst_mem->offset), 1,
+                    std::move(ptr_type)
+                );
+                dst_mem->base = std::move(po);
+                dst_mem->offset = std::make_unique<bimple::integer_constant>(
+                    byte_off, std::make_unique<bimple::integer>(64, false, 64)
+                );
+            }
+            dst_mem->type = std::make_unique<bimple::integer>(nbits, true, nbits);
+            dst_mem->is_bitfield = true;
+            dst_mem->bit_offset = bit_in_byte;
+            dst_mem->bit_width = nbits;
+            dst_mem->storage_type = std::make_unique<bimple::integer>(
+                storage_bits, false, storage_bits
+            );
+            return std::make_unique<bimple::unary_assignment>(
+                std::unique_ptr<bimple::atom>(std::move(dst)),
+                generate_atom(rhs),
+                bimple::operators::assign
+            );
+        }
         if(code == BIT_FIELD_REF) {
             // 2026-12-25：BIT_FIELD_REF <src, size_bits, bit_offset>
             // 從記憶體位置擷取任意位元欄位（核心常見於 struct 位元欄位。
@@ -1535,6 +1624,18 @@ public:
         tree cond = gimple_assign_rhs1(statement);
         tree tval = gimple_assign_rhs2(statement);
         tree fval = gimple_assign_rhs3(statement);
+        // 2026-12-26：GCC 的 VEC_PERM_EXPR（向量排列）。三個運算元分別是
+        // 兩個輸入向量與遮罩向量，對應 LLVM 的 shufflevector；不要走一般
+        // 條件運算（cond ? tval : fval）路徑。
+        if(gimple_assign_rhs_code(statement) == VEC_PERM_EXPR) {
+            return std::make_unique<bimple::ternary_assignment>(
+                generate_atom(lhs),
+                generate_atom(cond),
+                generate_atom(tval),
+                generate_atom(fval),
+                bimple::operators::vec_perm
+            );
+        }
         auto result = std::make_unique<bimple::ternary_assignment>(
             generate_atom(lhs),
             nullptr,
@@ -1853,6 +1954,21 @@ public:
                 ba->rhs3 = generate_atom(arg2);
                 return ba;
             }
+            if(ifn == IFN_SPACESHIP) {
+                // 2026-12-25：GCC 17 的 .SPACESHIP (a, b, hint)（三向比較）：
+                // 整數回傳 (a > b) - (a < b)，即 -1／0／1；
+                // 浮點數另外有 unordered（回傳 2）。
+                VERIFY(lhs != NULL_TREE, "SPACESHIP 缺少左值");
+                tree arg0 = gimple_call_arg(statement, 0);
+                tree arg1 = gimple_call_arg(statement, 1);
+                return std::make_unique<bimple::binary_assignment>(
+                    generate_atom(lhs),
+                    generate_atom(arg0),
+                    generate_atom(arg1),
+                    bimple::operators::spaceship,
+                    false
+                );
+            }
             VERIFY(false, "GIMPLE internal function call 尚未支援",
                    internal_fn_name(ifn));
         }
@@ -1959,6 +2075,10 @@ public:
                 mapped = "llvm.trap";
             } else if(ae->name == "__builtin_prefetch") {
                 mapped = "llvm.prefetch";
+            } else if(ae->name == "__builtin_dwarf_cfa") {
+                // 2026-12-26：GCC 的 __builtin_dwarf_cfa() 回傳 DWARF CFA，
+                // 由 codegen 展開為 llvm.frameaddress(0) + 16。
+                mapped = "wyrm.dwarf_cfa";
             }
             if(!mapped.empty()) {
                 wyrm_globals::referenced_functions.erase(ae->name);
@@ -2364,12 +2484,47 @@ public:
         }
     }
 
+    // 2026-12-26：依 GCC 的每函式 target options 產生 LLVM IR 的 target-features
+    // 屬性。LTO 時 amdgpu display 的 FPU 編譯單元（-msse -msse2 -mhard-float）
+    // 與一般核心程式碼（-mno-sse -mno-sse2 -mno-80387）會合併在同一個 LLVM
+    // module；模組層 clang 旗標固定是核心基準（無 SSE／MMX／x87），因此要把
+    // 個別函式啟用的 ISA 寫成 "target-features"="+sse,+sse2,+x87"，否則 FP 運算
+    // 會被 clang 降成核心不提供的 libgcc 軟體浮點函式（__adddf3 等）。
+    static std::string function_target_features(tree decl) {
+        cl_target_option* to = target_opts_for_fn(decl);
+        if(!to) return "";
+        const HOST_WIDE_INT isa = to->x_ix86_isa_flags;
+        const HOST_WIDE_INT tf = to->x_target_flags;
+        std::string features;
+        auto add = [&](bool enabled, const char* name) {
+            if(enabled) {
+                if(!features.empty()) features += ",";
+                features += "+";
+                features += name;
+            }
+        };
+        add((isa & OPTION_MASK_ISA_SSE) != 0, "sse");
+        add((isa & OPTION_MASK_ISA_SSE2) != 0, "sse2");
+        add((isa & OPTION_MASK_ISA_SSE3) != 0, "sse3");
+        add((isa & OPTION_MASK_ISA_SSSE3) != 0, "ssse3");
+        add((isa & OPTION_MASK_ISA_SSE4_1) != 0, "sse4.1");
+        add((isa & OPTION_MASK_ISA_SSE4_2) != 0, "sse4.2");
+        add((isa & OPTION_MASK_ISA_SSE4A) != 0, "sse4a");
+        add((isa & OPTION_MASK_ISA_AVX) != 0, "avx");
+        add((isa & OPTION_MASK_ISA_AVX2) != 0, "avx2");
+        add((isa & OPTION_MASK_ISA_AVX512F) != 0, "avx512f");
+        add((isa & OPTION_MASK_ISA_MMX) != 0, "mmx");
+        add((tf & MASK_80387) != 0, "x87");
+        return features;
+    }
+
     bimple::function generate_function(function* fun) {
         current_fun = fun;
         volatile_nodes.clear();
         full_complex_names.clear();
         bimple::function function;
         function.identifier = decl_name(fun->decl);
+        function.target_features = function_target_features(fun->decl);
         record_symbol_dso_local(function.identifier, fun->decl);
         function.is_used = DECL_PRESERVE_P(fun->decl);
         // GCC 的 nocf_check 屬性掛在函式型別（FUNCTION_TYPE）的 attributes，
@@ -2377,6 +2532,18 @@ public:
         if(lookup_attribute("nocf_check", TYPE_ATTRIBUTES(TREE_TYPE(fun->decl))) ||
            lookup_attribute("nocf_check", DECL_ATTRIBUTES(fun->decl))) {
             function.nocf_check = true;
+        }
+        // 2026-12-26：不要把 notrace 函式加上 fentry，也不要對
+        // __no_stack_protector 函式加 stack protector。
+        if(lookup_attribute("no_instrument_function", DECL_ATTRIBUTES(fun->decl))) {
+            function.no_instrument_function = true;
+        }
+        if(lookup_attribute("no_stack_protector", DECL_ATTRIBUTES(fun->decl)) ||
+           lookup_attribute("no_stack_protector", TYPE_ATTRIBUTES(TREE_TYPE(fun->decl)))) {
+            function.no_stack_protector = true;
+        }
+        if(lookup_attribute("stack_protect", DECL_ATTRIBUTES(fun->decl))) {
+            function.stack_protect = true;
         }
         if(tree pfe = lookup_attribute("patchable_function_entry",
                                         DECL_ATTRIBUTES(fun->decl))) {

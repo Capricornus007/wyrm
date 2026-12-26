@@ -95,15 +95,26 @@ namespace bimple {
         // 這類布林型別。LLVM IR 以 i8 表示（與 clang ABI 一致），
         // 轉換進來時必須正規化成 0/1（`x != 0`）而不是截斷。
         bool is_boolean;
-        integer(unsigned bits, bool is_unsigned, std::size_t size, bool is_boolean = false) :
+        // 2026-12-25：LTO 串流時可能遇到只宣告、未定義的 enum（例如函式型別
+        // 的參數是指向不完整 enum 的指標）。LLVM opaque pointer 只需要 ptr，
+        // 真要做為值使用時 codegen 會明確拒絕。
+        bool incomplete;
+        integer(unsigned bits, bool is_unsigned, std::size_t size, bool is_boolean = false,
+                bool incomplete = false) :
             type(struct_tag(), size),
             bits(bits),
             is_unsigned(is_unsigned),
-            is_boolean(is_boolean) {}
+            is_boolean(is_boolean),
+            incomplete(incomplete) {}
         std::string to_string() const override {
-            return fmt::format("{}int{}", is_unsigned ? "u" : "", bits);
+            return fmt::format(
+                "{}{}int{}", incomplete ? "incomplete-" : "", is_unsigned ? "u" : "", bits
+            );
         }
         bool operator==(const integer& other) const {
+            if(incomplete || other.incomplete) {
+                return incomplete == other.incomplete;
+            }
             return bits == other.bits && is_unsigned == other.is_unsigned;
         }
         static constexpr type_tag struct_tag() {
@@ -297,7 +308,9 @@ namespace bimple {
         real_constant,
         bytes_constant,
         vector_constant,
-        complex_constant
+        complex_constant,
+        view_convert_expr,
+        bit_field_ref
     };
 
     struct atom {
@@ -629,6 +642,53 @@ namespace bimple {
         }
     };
 
+    // 2026-12-25：VIEW_CONVERT_EXPR（相同大小的位元重新解讀）出現在非指定位置
+    // （例如呼叫參數 `__VIEW_CONVERT <union kid_t>(new->uid)`）。
+    struct view_convert_expr : public atom {
+        std::unique_ptr<atom> value;
+        view_convert_expr() : atom(struct_tag(), nullptr) {}
+        view_convert_expr(
+            std::unique_ptr<atom>&& value,
+            std::unique_ptr<bimple::type>&& target_type
+        ) :
+            atom(struct_tag(), std::move(target_type)),
+            value(std::move(value)) {}
+        std::string to_string(bool types = false) const override {
+            return fmt::format("view_convert({})", value->to_string(types));
+        }
+        static constexpr atom_tag struct_tag() {
+            return atom_tag::view_convert_expr;
+        }
+    };
+
+    // 2026-12-25：BIT_FIELD_REF 出現在非指定位置（例如被包在 VIEW_CONVERT_EXPR
+    // 或呼叫參數中）。保留來源、位移與寬度，由 codegen 在述句前擷取位元欄位。
+    struct bit_field_ref : public atom {
+        std::unique_ptr<atom> source;
+        uint64_t bit_offset = 0;
+        uint64_t bit_width = 0;
+        bit_field_ref() : atom(struct_tag(), nullptr) {}
+        bit_field_ref(
+            std::unique_ptr<atom>&& source,
+            uint64_t bit_offset,
+            uint64_t bit_width,
+            std::unique_ptr<bimple::type>&& type
+        ) :
+            atom(struct_tag(), std::move(type)),
+            source(std::move(source)),
+            bit_offset(bit_offset),
+            bit_width(bit_width) {}
+        std::string to_string(bool types = false) const override {
+            return fmt::format(
+                "bit_field_ref({}, {}, {})",
+                source->to_string(types), bit_offset, bit_width
+            );
+        }
+        static constexpr atom_tag struct_tag() {
+            return atom_tag::bit_field_ref;
+        }
+    };
+
     struct phi {
         variable result;
         // 2026-12-25：PHI 的來源值可能是常數（例如迴圈的初始 0），改存 atom。
@@ -730,6 +790,10 @@ namespace bimple {
         usubc,
         // 2026-12-25：動態堆疊配置（GCC 的 alloca／__builtin_alloca）。
         alloca,
+        // 2026-12-25：GCC 的 .SPACESHIP（三向比較，回傳 -1／0／1，浮點 unordered 為 2）。
+        spaceship,
+        // 2026-12-26：GCC 的 VEC_PERM_EXPR（向量排列，對應 LLVM shufflevector）。
+        vec_perm,
     };
 
     inline std::string to_string(operators op) {
@@ -838,6 +902,10 @@ namespace bimple {
                 return "usubc";
             case alloca:
                 return "alloca";
+            case spaceship:
+                return "spaceship";
+            case vec_perm:
+                return "vec_perm";
             default:
                 VERIFY(false, "Unhandled operator", op);
                 __builtin_unreachable();
@@ -889,16 +957,21 @@ namespace bimple {
         bool cond_is_comparison = false;
         operators cond_op = operators::eq;
         std::unique_ptr<atom> cond_rhs;
+        // 2026-12-26：vec_perm 時 cond=true_value 是兩個輸入向量，
+        // false_value 是遮罩向量（對應 VEC_PERM_EXPR 的三個運算元）。
+        operators op = operators::assign;
         ternary_assignment(
             std::unique_ptr<atom>&& lhs,
             std::unique_ptr<atom>&& cond,
             std::unique_ptr<atom>&& true_value,
-            std::unique_ptr<atom>&& false_value
+            std::unique_ptr<atom>&& false_value,
+            operators op = operators::assign
         ) :
             assignment(struct_tag(), std::move(lhs)),
             cond(std::move(cond)),
             true_value(std::move(true_value)),
-            false_value(std::move(false_value)) {};
+            false_value(std::move(false_value)),
+            op(op) {};
 
         std::string to_string(bool types = false) const override {
             return fmt::format(
@@ -1160,6 +1233,16 @@ namespace bimple {
         // patchable-function-prefix 是 M（entry 前）。
         int patchable_function_entry = -1;
         int patchable_function_prefix = -1;
+        // 2026-12-26：__attribute__((no_instrument_function))（核心 notrace），
+        // 對應 LLVM IR 不加 fentry／mrecord-mcount。
+        bool no_instrument_function = false;
+        // 2026-12-26：__attribute__((no_stack_protector))（核心 __no_stack_protector）。
+        bool no_stack_protector = false;
+        // 2026-12-26：__attribute__((stack_protect))（GCC -fstack-protector-explicit）。
+        bool stack_protect = false;
+        // 2026-12-26：每函式的 LLVM target-features 屬性（例如 amdgpu display
+        // 的 FPU 函式需要 +sse,+sse2,+x87，其餘核心程式碼維持無 SSE）。
+        std::string target_features;
         std::vector<std::pair<std::string, std::unique_ptr<type>>> args;
         // 2026-12-25：可變參數函式（kernel 的 snprintf、sscanf、seq_buf_printf 等）。
         // LLVM IR 的函式定義必須帶 `...`，否則 llvm.va_start 會被驗證器拒絕。

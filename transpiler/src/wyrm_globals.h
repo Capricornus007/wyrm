@@ -59,6 +59,23 @@ namespace wyrm_globals {
     inline bool cf_protection_branch = false;
     inline int patchable_function_entry = -1;
     inline int patchable_function_prefix = -1;
+    // 2026-12-26：-mfunction-return=thunk-extern（核心 CONFIG_MITIGATION_RETHUNK）。
+    // clang 對 .ll 輸入不會自動加 fn_ret_thunk_extern 函式屬性。
+    inline bool function_return_thunk_extern = false;
+    // 2026-12-26：-mno-red-zone（核心 -mno-red-zone）。
+    inline bool no_red_zone = false;
+    // 2026-12-26：-fstack-protector 模式：0 無、1 ssp、2 sspreq（all）、
+    // 3 sspstrong、4 explicit。
+    inline int stack_protect_mode = 0;
+    // 2026-12-26：-pg -mfentry／-mrecord-mcount，對應 LLVM IR 的
+    // fentry-call 與 mrecord-mcount 函式屬性。
+    inline bool profile_fentry = false;
+    inline bool record_mcount = false;
+    // 2026-12-26：-mstack-protector-guard-reg=gs
+    // -mstack-protector-guard-symbol=__ref_stack_chk_guard 等（module flags）。
+    inline std::string stack_protector_guard_reg;
+    inline std::string stack_protector_guard_symbol;
+    inline std::string stack_protector_guard_offset;
     // 2026-12-25：即使在 PIC（例如 arch/x86/boot/startup 的 -fPIC）下，
     // 具有 hidden visibility（include/linux/hidden.h）或非 TREE_PUBLIC 的符號
     // 也不可能被 interpose，與 clang 一樣標成 dso_local（LLVM 才接受
@@ -212,10 +229,49 @@ namespace wyrm_globals {
         for(const auto& [reg, id] : register_metadata) {
             f << id << " = !{!\"" << reg << "\"}\n";
         }
-        if(cf_protection_branch) {
-            std::string id = "!" + std::to_string(next_metadata_id++);
-            f << "!llvm.module.flags = !{" << id << "}\n";
-            f << id << " = !{i32 8, !\"cf-protection-branch\", i32 1}\n";
+        {
+            // 2026-12-26：所有 module flag 匯集成同一個 !llvm.module.flags。
+            // cf-protection-branch 的 behavior 是 8（Max），stack protector guard
+            // 的 behavior 是 1（Error），與 clang 前端輸出一致。
+            std::vector<std::string> mf_ids;
+            std::vector<std::string> mf_defs;
+            auto add_module_flag = [&](const std::string& definition) {
+                std::string id = "!" + std::to_string(next_metadata_id++);
+                mf_ids.push_back(id);
+                mf_defs.push_back(id + " = " + definition);
+            };
+            if(cf_protection_branch) {
+                add_module_flag("!{i32 8, !\"cf-protection-branch\", i32 1}");
+            }
+            if(!stack_protector_guard_reg.empty()) {
+                add_module_flag(
+                    "!{i32 1, !\"stack-protector-guard-reg\", !\"" +
+                    stack_protector_guard_reg + "\"}"
+                );
+            }
+            if(!stack_protector_guard_symbol.empty()) {
+                add_module_flag(
+                    "!{i32 1, !\"stack-protector-guard-symbol\", !\"" +
+                    stack_protector_guard_symbol + "\"}"
+                );
+            }
+            if(!stack_protector_guard_offset.empty()) {
+                add_module_flag(
+                    "!{i32 1, !\"stack-protector-guard-offset\", !\"" +
+                    stack_protector_guard_offset + "\"}"
+                );
+            }
+            if(!mf_ids.empty()) {
+                f << "!llvm.module.flags = !{";
+                for(size_t i = 0; i < mf_ids.size(); i++) {
+                    if(i) f << ", ";
+                    f << mf_ids[i];
+                }
+                f << "}\n";
+                for(const auto& def : mf_defs) {
+                    f << def << "\n";
+                }
+            }
         }
         register_metadata.clear();
         f.close();

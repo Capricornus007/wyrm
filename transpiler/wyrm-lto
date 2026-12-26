@@ -16,6 +16,9 @@
 #   WYRM_PLUGIN   libplugin.so 路徑（預設 /usr/lib/wyrm/libplugin.so）
 #   CLANG          clang 執行檔（預設 clang）
 #   GCC_CC         gcc 執行檔（預設 gcc）
+#   WYRM_IR_KEEP  若設定，轉譯後的完整 LLVM IR 會另外複製到這個路徑（除錯用）
+#   WYRM_OBJ_KEEP 若設定，clang+lld 產生的輸出會另外複製到這個路徑（除錯用）
+#   WYRM_USE_IR   若設定，跳過 GCC LTO 階段，直接使用該路徑的 LLVM IR（除錯用）
 set -eu
 
 PLUGIN="${WYRM_PLUGIN:-/usr/lib/wyrm/libplugin.so}"
@@ -52,6 +55,108 @@ LD_LIBRARY_PATH="$WYRM_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_LIBRARY_PATH
 GCC_BIN="${GCC_CC:-gcc}"
 
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/wyrm-lto.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+# 2026-12-25：GCC LTO 物件的實際機器碼是空的，內容在 .gnu.lto_* 段；
+# Wyrm 已把合併後的 GIMPLE 轉成 LLVM IR。
+# 若把 GCC LTO 物件原樣交給 clang+lld，lld -r 會把整段 .gnu.lto_* 抄進產物
+# （實測會多出 164 個段與 __gnu_lto_slim 符號）。所以給 clang 的輸入只保留
+# 原生（.S／-fno-lto）物件，以及 thin archive 裡的原生成員。
+is_gcc_lto_object() {
+    [ -f "$1" ] || return 1
+    LC_ALL=C grep -qa '\.gnu\.lto_' "$1"
+}
+
+append_clang_input() {
+    local arg="$1"
+    local line tok m p dir is_thin has_lto outdir filtered
+    local -a toks
+    case "$arg" in
+        @*)
+            local rsp="${arg#@}"
+            if [ -f "$rsp" ]; then
+                while IFS= read -r line || [ -n "$line" ]; do
+                    read -r -a toks <<< "$line"
+                    for tok in "${toks[@]}"; do
+                        append_clang_input "$tok"
+                    done
+                done < "$rsp"
+            else
+                CLANG_ARGS+=("$arg")
+            fi
+            ;;
+        *.a)
+            if [ ! -f "$arg" ] || ! command -v ar >/dev/null 2>&1; then
+                CLANG_ARGS+=("$arg")
+                return
+            fi
+            is_thin=0
+            if head -c 8 "$arg" 2>/dev/null | grep -q "<thin>"; then
+                is_thin=1
+            fi
+            dir=$(dirname "$arg")
+            if ! members=$(ar t "$arg" 2>/dev/null); then
+                CLANG_ARGS+=("$arg")
+                return
+            fi
+            has_lto=0
+            while IFS= read -r m; do
+                [ -n "$m" ] || continue
+                if [ "$is_thin" = 1 ]; then
+                    case "$m" in /*) p="$m" ;; *) p="$dir/$m" ;; esac
+                    if is_gcc_lto_object "$p"; then
+                        has_lto=1
+                        break
+                    fi
+                else
+                    if ar p "$arg" "$m" 2>/dev/null | LC_ALL=C grep -qa '\.gnu\.lto_'; then
+                        has_lto=1
+                        break
+                    fi
+                fi
+            done <<< "$members"
+            if [ "$has_lto" = 0 ]; then
+                CLANG_ARGS+=("$arg")
+                return
+            fi
+            if [ "$is_thin" = 1 ]; then
+                while IFS= read -r m; do
+                    [ -n "$m" ] || continue
+                    case "$m" in /*) p="$m" ;; *) p="$dir/$m" ;; esac
+                    if [ -f "$p" ] && ! is_gcc_lto_object "$p"; then
+                        CLANG_ARGS+=("$p")
+                    fi
+                done <<< "$members"
+            else
+                outdir=$(mktemp -d "$TMP/ar.XXXXXX")
+                if ( cd "$outdir" && ar x "$arg" ); then
+                    filtered="$outdir.filtered.a"
+                    for m in $members; do
+                        [ -f "$outdir/$m" ] || continue
+                        if ! is_gcc_lto_object "$outdir/$m"; then
+                            ar rcs "$filtered" "$outdir/$m" >/dev/null 2>&1 || true
+                        fi
+                    done
+                    if [ -f "$filtered" ]; then
+                        CLANG_ARGS+=("$filtered")
+                    fi
+                else
+                    CLANG_ARGS+=("$arg")
+                fi
+            fi
+            ;;
+        *.o|*.lo|*.obj)
+            if ! is_gcc_lto_object "$arg"; then
+                CLANG_ARGS+=("$arg")
+            fi
+            ;;
+        *)
+            CLANG_ARGS+=("$arg")
+            ;;
+    esac
+}
+
 # 2026-12-25：組譯檔（.S／.s）沒有 GIMPLE，直接交給 GCC 組譯。
 # 另外 32／16 位元編譯單元（arch/x86/entry/vdso/vdso32 的 -m32、
 # arch/x86/realmode/rm 的 -m16）：Wyrm 目前固定輸出 x86_64 target triple，
@@ -69,6 +174,9 @@ GCC_ARGS=()
 CLANG_ARGS=()
 COMPILE_ONLY=0
 SKIP_CLANG=0
+# 2026-12-25：GCC LTO 模式（-flto、且後面沒有 -fno-lto 蓋掉）。
+# 單一 TU 只產生 GCC LTO 物件，Wyrm 轉譯留到連結階段（lto1）做整程式 LTO。
+LTO_COMPILE=0
 for a in "${USER_ARGS[@]}"; do
     if [ "$SKIP_CLANG" = 1 ]; then
         # 例如 -include 的檔名：只給 GCC。
@@ -78,7 +186,17 @@ for a in "${USER_ARGS[@]}"; do
     fi
     case "$a" in
         -c) COMPILE_ONLY=1; GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
-        -flto|-flto=*|-fno-lto|-fuse-linker-plugin|-fno-fat-lto-objects|-ffat-lto-objects|-fplugin=*)
+        # 2026-12-26：kernel/bounds.s、arch/x86/kernel/asm-offsets.s 等用 `-S`
+        # 產生組譯檔（再由 Kbuild 的 sed 解析 `->NAME value` 註解）。
+        # 與 -c 一樣走單一 TU 模式，由 Wyrm 產生 IR 再讓 clang -S 輸出組譯。
+        -S) COMPILE_ONLY=1; GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
+        -flto|-flto=*)
+            LTO_COMPILE=1
+            GCC_ARGS+=("$a") ;;
+        -fno-lto)
+            LTO_COMPILE=0
+            GCC_ARGS+=("$a") ;;
+        -fuse-linker-plugin|-fno-fat-lto-objects|-ffat-lto-objects|-fplugin=*)
             GCC_ARGS+=("$a") ;;
         -Wl,-plugin-opt=*|-Wl,-plugin-opt,*)
             GCC_ARGS+=("$a") ;;
@@ -86,11 +204,29 @@ for a in "${USER_ARGS[@]}"; do
         # 不能讓 clang 再編一次原始碼（會 duplicate symbol main）。
         *.c|*.cc|*.cpp|*.cxx|*.C|*.m|*.mm)
             GCC_ARGS+=("$a") ;;
+        # 2026-12-26：scripts/gen-btf.sh 會用
+        # `echo "" | ${CC} ... -fno-lto -c -x c -o .tmp_vmlinux1.btf.o -`
+        # 編譯空白的 C 原始碼（之後再用 objcopy 塞入 .BTF 段）。這兩個參數只給
+        # GCC：若傳給 clang，`-x c` 會讓 clang 把 all.ll 當 C 原始碼，且 `-`
+        # 與 all.ll 兩個輸入加上 -o 會報
+        # "cannot specify -o when generating multiple output files"。
+        -x)
+            GCC_ARGS+=("$a"); SKIP_CLANG=1 ;;
+        -)
+            GCC_ARGS+=("$a") ;;
         # 前置處理／相依檔／警告選項只給 GCC：Wyrm 已經從 GIMPLE 產生 LLVM IR，
         # clang 只需要負責 LLVM IR → 機器碼的程式碼產生選項；把 C 前端的選項
         # 傳給 clang 會得到 -Wunused-command-line-argument（核心帶 -Werror 會失敗）。
         -include|-imacros|-I|-isystem|-idirafter|-D|-U|-MF|-MT|-MQ)
             GCC_ARGS+=("$a"); SKIP_CLANG=1 ;;
+        # 2026-12-26：-Wl,... 是連結器旗標（最終 vmlinux 連結時由 scripts/gcc-ld
+        # 產生：--script=、--whole-archive、--build-id=... 等），必須交給 clang／lld。
+        # 不能落入下面的 -W*（GCC 警告旗標）分支被吃掉，否則連結器 script 不會生效，
+        # 會出現大量 linker script 符號（jiffies、_stext 等）未定義的錯誤。
+        # GCC 階段的連結產物會被丟棄，但 GCC 連結仍需要同一份 linker script 才能完成，
+        # 所以兩邊都給。
+        -Wl,*)
+            GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
         -W*|-w|-I*|-isystem*|-idirafter*|-D*|-U*|-MMD|-MD|-MP|-MF*|-MT*|-MQ*|-Wp,*)
             GCC_ARGS+=("$a") ;;
         -fdiagnostics-*|-fconserve-stack|-fivopts|-falign-jumps=*|-falign-loops=*|\
@@ -110,19 +246,26 @@ for a in "${USER_ARGS[@]}"; do
             GCC_ARGS+=("$a"); CLANG_ARGS+=("-mretpoline") ;;
         -mindirect-branch=*|-mindirect-branch-register)
             GCC_ARGS+=("$a") ;;
+        # GCC LTO 連結旗標：只給 GCC，clang 不認識。
+        -flinker-output=*|-fwhole-program|-flto-toplevel-asm-heuristics|-fipa-cp-clone)
+            GCC_ARGS+=("$a") ;;
         -fno-allow-store-data-races|-fzero-init-padding-bits=*|-fdiagnostics-show-context=*|\
         -fmin-function-alignment=*|-fconserve-stack|-fivopts|-falign-jumps=*|-falign-loops=*|\
         -finline-stringops=*|-fno-inline-stringops=*|-fno-gcse|\
         -mskip-rax-setup)
             GCC_ARGS+=("$a") ;;
         *)
-            GCC_ARGS+=("$a"); CLANG_ARGS+=("$a") ;;
+            GCC_ARGS+=("$a")
+            append_clang_input "$a" ;;
     esac
 done
 
 # 2026-12-25：clang 直接讀 .ll 時不會把 -fcf-protection=branch 與
 # -fpatchable-function-entry=N,M 轉成 LLVM IR 的 module flag／函式屬性，
-# 必須由 plugin 自己輸出。這裡把命令列旗標轉給 plugin。
+# 必須由 plugin 依 GCC 的 global_options 自己輸出。這裡保留環境變數作為
+# 單一 TU／除錯用途的旗標來源。
+# 2026-12-26：LTO 最後連結時命令列沒有每編譯單元的 codegen 旗標，plugin
+# 會依 lto1 還原的 global_options 寫出 clang 旗標檔（WYRM_CLANG_FLAGS_OUT）。
 CF_PROTECTION_BRANCH=0
 PATCHABLE_FUNCTION_ENTRY=""
 for a in "${USER_ARGS[@]}"; do
@@ -154,18 +297,32 @@ case "$GCC_MAJOR" in
         ;;
 esac
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/wyrm-lto.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
 IR="$TMP/all.ll"
 rm -f "$IR"
 
+# 2026-12-26：所有交給 GCC 的 C 編譯／LTO 階段都加上 -fno-tree-vectorize。
+# GCC 17 在 -O2 預設啟用自動向量化，amdgpu display 的浮點程式碼會被向量化成
+# 向量 GIMPLE（VEC_UNPACK_FLOAT_LO_EXPR、VEC_PACK_TRUNC_EXPR、VEC_COND_EXPR 等），
+# Wyrm 尚未完整支援這些 GCC 自動向量化節點。關掉 GCC 的自動向量化可避免產生
+# 這些節點（明確寫在原始碼中的 vector_size 向量仍然保留並由 Wyrm 支援）。
+# 這個選項必須在編譯 LTO 物件時就傳入：實測只在最終連結時傳 -fno-tree-vectorize
+# 無法覆蓋 LTO 物件 .gnu.lto_.opts 裡依 -O2 決定的選項。
 if [ "$COMPILE_ONLY" = 1 ]; then
+    if [ "$LTO_COMPILE" = 1 ]; then
+        # GCC LTO 編譯模式：只交給 GCC 產生 LTO 物件（slim，內含 GIMPLE）。
+        # Wyrm plugin 在最終 lto1（vmlinux.o／模組連結）才轉譯整程式 GIMPLE。
+        "$GCC_BIN" "${GCC_ARGS[@]}" -fno-tree-vectorize -o "$OUT" || {
+            echo "wyrm-lto: GCC LTO 編譯階段失敗" >&2; exit 1; }
+        echo "wyrm-lto: GCC LTO 物件 → $OUT" >&2
+        exit 0
+    fi
     # 單一 TU 編譯模式：plugin 在 cc1 的 optimized pass 輸出 IR（不經 LTO）。
     # WYRM_LTO_ONLY 不設定，讓 cc1 也輸出。
     WYRM_IR_OUT="$IR" "$GCC_BIN" "${GCC_ARGS[@]}" \
-        -fplugin="$PLUGIN" -o "$TMP/input.o" || {
+        -fno-tree-vectorize -fplugin="$PLUGIN" -o "$TMP/input.o" || {
         echo "wyrm-lto: GCC 編譯階段失敗" >&2; exit 1; }
     [ -s "$IR" ] || { echo "wyrm-lto: Wyrm 沒有產生 LLVM IR" >&2; exit 1; }
+    if [ -n "${WYRM_IR_KEEP:-}" ]; then cp "$IR" "$WYRM_IR_KEEP"; fi
     if [ "$EMIT_ONLY" = 1 ]; then
         cp "$IR" "$OUT"; echo "wyrm-lto: 已輸出 LLVM IR → $OUT" >&2; exit 0
     fi
@@ -176,10 +333,28 @@ fi
 
 # 完整 LTO 模式：GCC 先跑 lto1（plugin 在 lto1 optimized pass 輸出合併後的 IR），
 # GCC 自己的連結結果寫到暫存檔並丟棄；最終產物由 clang+lld 從 Wyrm IR 產生。
-WYRM_IR_OUT="$IR" WYRM_LTO_ONLY=1 "$GCC_BIN" "${GCC_ARGS[@]}" \
-    -flto -flto-partition=one -fplugin="$PLUGIN" -o "$TMP/gcc-out" || {
-    echo "wyrm-lto: GCC LTO 階段失敗" >&2; exit 1; }
-[ -s "$IR" ] || { echo "wyrm-lto: Wyrm 沒有在 LTO 階段產生 LLVM IR" >&2; exit 1; }
+if [ -n "${WYRM_USE_IR:-}" ]; then
+    # 除錯用：跳過 GCC LTO 階段，直接使用現有的完整 LLVM IR（搭配
+    # WYRM_OBJ_KEEP 可在不重跑 lto1 的情況下重建 vmlinux.o）。
+    cp "$WYRM_USE_IR" "$IR"
+else
+    CLANG_FLAGS_FILE="$TMP/clang_flags"
+    rm -f "$CLANG_FLAGS_FILE"
+    WYRM_IR_OUT="$IR" WYRM_LTO_ONLY=1 WYRM_CLANG_FLAGS_OUT="$CLANG_FLAGS_FILE" \
+        "$GCC_BIN" "${GCC_ARGS[@]}" \
+        -flto -flto-partition=one -fno-tree-vectorize -fplugin="$PLUGIN" -o "$TMP/gcc-out" || {
+        echo "wyrm-lto: GCC LTO 階段失敗" >&2; exit 1; }
+fi
+if [ ! -s "$IR" ]; then
+    # 2026-12-25：輸入全是原生物件（例如 GCC LTO 的 vmlinux.o 已在上一階段完成
+    # LTO＋Wyrm，最終 vmlinux 連結只剩原生物件）→ 沒有 GIMPLE 可轉譯，
+    # 直接由 clang+lld 連結。
+    "$CLANG" -fuse-ld=lld "${CLANG_ARGS[@]}" -o "$OUT"
+    echo "wyrm-lto: 無 LTO 輸入，clang+lld 直接連結 → $OUT" >&2
+    exit 0
+fi
+
+if [ -n "${WYRM_IR_KEEP:-}" ]; then cp "$IR" "$WYRM_IR_KEEP"; fi
 
 if [ "$EMIT_ONLY" = 1 ]; then
     cp "$IR" "$OUT"
@@ -187,5 +362,16 @@ if [ "$EMIT_ONLY" = 1 ]; then
     exit 0
 fi
 
+# 2026-12-26：附加 plugin 依 GCC global_options 產生的 clang 旗標
+# （-mcmodel=kernel、-mstack-alignment=8、-mno-sse、-mretpoline-external-thunk、
+# -mharden-sls=all、-fno-jump-tables 等）。
+if [ -n "${CLANG_FLAGS_FILE:-}" ] && [ -s "$CLANG_FLAGS_FILE" ]; then
+    while IFS= read -r flag || [ -n "$flag" ]; do
+        [ -n "$flag" ] || continue
+        CLANG_ARGS+=("$flag")
+    done < "$CLANG_FLAGS_FILE"
+fi
+
 "$CLANG" -fuse-ld=lld "${CLANG_ARGS[@]}" "$IR" -o "$OUT"
+if [ -n "${WYRM_OBJ_KEEP:-}" ]; then cp "$OUT" "$WYRM_OBJ_KEEP"; fi
 echo "wyrm-lto: clang+lld 完成 → $OUT" >&2

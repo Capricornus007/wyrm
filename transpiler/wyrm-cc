@@ -1,0 +1,28 @@
+#!/bin/sh
+# wyrm-cc - Wyrm 編譯器驅動（CC 包裝）
+#
+# 查詢類／只跑前置階段的呼叫（--version、-dumpversion、-print-*、-E、
+# 編譯器自我探測傳 /dev/null 等）直接交給 gcc；
+# 其餘呼叫（含 GCC LTO 連結）交給 wyrm-lto：
+#   GCC（-flto -fplugin=libplugin.so）在 lto1 把合併後的 GIMPLE → LLVM IR，
+#   再由 clang + ld.lld 編譯連結成最終產物。
+#
+# 環境變數：
+#   WYRM_PLUGIN   libplugin.so 路徑（預設 /usr/lib/wyrm/libplugin.so）
+#   CLANG          clang 執行檔（預設 clang，建議 PATH 前置 /opt/llvm24-dist/bin）
+#   GCC_CC         gcc 執行檔（預設 gcc）
+for a in "$@"; do
+    case "$a" in
+        --version|-v|-dumpversion|-dumpmachine|-dumpfullversion|-print-*|-E)
+            exec gcc "$@" ;;
+        /dev/null)
+            exec gcc "$@" ;;
+    esac
+done
+export WYRM_PLUGIN=${WYRM_PLUGIN:-/usr/lib/wyrm/libplugin.so}
+export GCC_CC=${GCC_CC:-gcc}
+self_dir=$(dirname "$0")
+if [ -x "$self_dir/wyrm-lto" ]; then
+    exec "$self_dir/wyrm-lto" "$@"
+fi
+exec wyrm-lto "$@"

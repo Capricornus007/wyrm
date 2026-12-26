@@ -34,6 +34,30 @@ class llvm_codegen::impl {
     std::vector<std::string> pending;
     // 2026-12-25：asm goto 的輸出轉存指令必須放在 fallthrough 區塊的開頭。
     std::unordered_map<int, std::vector<std::string>> bb_prelude;
+    // 2026-12-26：asm goto 的輸出在 GIMPLE 中於 fallthrough 與所有 label 邊都有效
+    // （CC_HAS_ASM_GOTO_OUTPUT），但 callbr 是終止子，不能在它後面直接插入指令，
+    // 而且單一 SSA 名稱只能定義一次。做法：
+    //   callbr → 每條邊一個 trampoline 區塊（把輸出存進 alloca）
+    //          → 原本的 fallthrough／label 區塊
+    // 使用到輸出 SSA 名稱的地方改成從 alloca 載入。
+    struct asm_trampoline {
+        int target_bb = -1;
+        std::vector<std::string> prelude; // generate_asm 填：extractvalue／store
+        std::vector<std::string> late;    // generate_phi 填：PHI 輸入值的計算
+    };
+    std::map<std::string, asm_trampoline> asm_trampolines;
+    // (asm 區塊 << 32 | 目標區塊) → 依序的 trampoline 標籤（不含 %）
+    std::unordered_map<long long, std::vector<std::string>> asm_tramp_by_edge;
+    // asm 區塊 → 依序的 trampoline 標籤（fallthrough 在前，再來是各 label）
+    std::unordered_map<int, std::vector<std::string>> asm_block_labels;
+    // asm goto 輸出 SSA 名稱 → 儲存該輸出值的 alloca
+    struct asm_output_slot {
+        std::string slot;
+        std::string type;
+    };
+    std::unordered_map<std::string, asm_output_slot> asm_output_slots;
+    // asm 區塊的 asm_stmt 指標 → 區塊編號
+    std::unordered_map<const bimple::asm_stmt*, int> asm_stmt_bb;
     // bimple name -> llvm ir name
     std::unordered_map<std::string, std::string> name_map;
     // temporaries used for conditional results
@@ -43,6 +67,7 @@ public:
     std::string generate_type(const std::unique_ptr<bimple::type>& type) {
         // std::cout<<*type<<std::endl;
         if(auto* ptr = bimple::downcast<bimple::integer>(type)) {
+            VERIFY(!ptr->incomplete, "不完整的 enum 型別不可作為值使用");
             return fmt::format("i{}", ptr->bits);
         } else if(auto* ptr = bimple::downcast<bimple::real>(type)) {
             // TODO bfloat, ppc_fp128
@@ -85,6 +110,48 @@ public:
             VERIFY(false, "Unhandled type", type->tag);
             __builtin_unreachable();
         }
+    }
+
+    // 2026-12-26：把值 value（LLVM 型別 from_ty）位元重新解讀成 to_ty，
+    // 結果定義在 res。LLVM 的 bitcast 不接受聚合型別（[N x i8]、{...}），
+    // 聚合 ↔ 非聚合必須經由函式入口的 alloca 做記憶體往返；指標與整數
+    // 之間只能用 ptrtoint／inttoptr。回傳可能含多行指令。
+    std::string generate_reinterpret(
+        const std::string& res,
+        const std::string& from_ty,
+        const std::string& value,
+        const std::string& to_ty
+    ) {
+        if(from_ty == to_ty) {
+            return fmt::format("{} = freeze {} {}", res, from_ty, value);
+        }
+        auto is_aggregate_type = [](const std::string& ty) {
+            return !ty.empty() && (ty.front() == '[' || ty.front() == '{');
+        };
+        if(from_ty == "ptr" && to_ty == "ptr") {
+            return fmt::format("{} = freeze ptr {}", res, value);
+        }
+        if(from_ty == "ptr" && !to_ty.empty() && to_ty.front() == 'i') {
+            return fmt::format("{} = ptrtoint ptr {} to {}", res, value, to_ty);
+        }
+        if(to_ty == "ptr" && !from_ty.empty() && from_ty.front() == 'i') {
+            return fmt::format("{} = inttoptr {} {} to ptr", res, from_ty, value);
+        }
+        if(is_aggregate_type(from_ty) || is_aggregate_type(to_ty)) {
+            const std::string& slot_ty =
+                is_aggregate_type(from_ty) ? from_ty : to_ty;
+            auto slot = new_temp();
+            allocas.push_back(fmt::format(
+                "{} = alloca {}, align 16", slot, slot_ty
+            ));
+            return fmt::format(
+                "store {} {}, ptr {}, align 1\n{} = load {}, ptr {}, align 1",
+                from_ty, value, slot, res, to_ty, slot
+            );
+        }
+        return fmt::format(
+            "{} = bitcast {} {} to {}", res, from_ty, value, to_ty
+        );
     }
 
     // 2026-12-25：LLVM IR 不接受把整數常數直接當成指標運算元（例如 ptr 0），
@@ -198,6 +265,16 @@ public:
 
     std::string generate_atom(const std::unique_ptr<bimple::atom>& atom) {
         if(auto* ptr = bimple::downcast<bimple::variable>(atom)) {
+            // 2026-12-26：asm goto 的輸出 SSA 名稱：值存在 trampoline 寫入的
+            // alloca 裡，使用時先載入到暫存。
+            if(auto it = asm_output_slots.find(ptr->name);
+               it != asm_output_slots.end()) {
+                auto tmp = new_temp();
+                pending.push_back(fmt::format(
+                    "{} = load {}, ptr {}", tmp, it->second.type, it->second.slot
+                ));
+                return tmp;
+            }
             return llvm_name(ptr->name);
         } else if(auto* ptr = bimple::downcast<bimple::addr_expr>(atom)) {
             if(ptr->is_label) {
@@ -489,6 +566,136 @@ public:
             return std::to_string(v);
         } else if(auto* ptr = bimple::downcast<bimple::real_constant>(atom)) {
             return ptr->to_string(); // FIXME
+        } else if(auto* ptr = bimple::downcast<bimple::view_convert_expr>(atom)) {
+            // 2026-12-25：VIEW_CONVERT_EXPR 出現在呼叫參數等位置：
+            // 在述句前產生 freeze（同型別）或 bitcast（同大小不同型別）。
+            std::string value = generate_atom(ptr->value);
+            std::string ty = generate_type(ptr->type);
+            std::string rty = generate_type(ptr->value->type);
+            auto res = new_temp();
+            if(ty != rty) {
+                VERIFY(ptr->type->size == ptr->value->type->size,
+                       "VIEW_CONVERT_EXPR 兩側大小不同",
+                       ptr->type->size, ptr->value->type->size);
+            }
+            std::string code = generate_reinterpret(res, rty, value, ty);
+            std::size_t start = 0;
+            while(start <= code.size()) {
+                std::size_t end = code.find('\n', start);
+                if(end == std::string::npos) {
+                    if(start < code.size()) pending.push_back(code.substr(start));
+                    break;
+                }
+                pending.push_back(code.substr(start, end - start));
+                start = end + 1;
+            }
+            return res;
+        } else if(auto* ptr = bimple::downcast<bimple::bit_field_ref>(atom)) {
+            // 2026-12-25：BIT_FIELD_REF 出現在非指定位置：
+            // 於述句前把來源轉成整數、右移位移量、截斷到結果型別。
+            std::string code;
+            std::string src;
+            std::string sty;
+            unsigned src_bits = 0;
+            uint64_t shift_bits = ptr->bit_offset;
+            if(auto* src_mem = bimple::downcast<bimple::mem_ref>(ptr->source)) {
+                VERIFY(!src_mem->is_bitfield,
+                       "BIT_FIELD_REF 的記憶體來源不可已是位元欄位");
+                std::string addr;
+                code = generate_memref_addr(src_mem, &addr);
+                uint64_t byte_off = ptr->bit_offset / 8;
+                shift_bits = ptr->bit_offset % 8;
+                uint64_t storage_bits = 8;
+                while(storage_bits < shift_bits + ptr->bit_width) storage_bits *= 2;
+                VERIFY(storage_bits <= 64,
+                       "BIT_FIELD_REF 承載寬度超過 64 位元", storage_bits);
+                auto addr2 = new_temp();
+                if(!code.empty()) code += "\n";
+                code += fmt::format(
+                    "{} = getelementptr inbounds i8, ptr {}, i64 {}",
+                    addr2, addr, byte_off
+                );
+                auto raw = new_temp();
+                code += "\n" + fmt::format(
+                    "{} = load i{}, ptr {}, align 1", raw, storage_bits, addr2
+                );
+                src = raw;
+                sty = fmt::format("i{}", storage_bits);
+                src_bits = static_cast<unsigned>(storage_bits);
+            } else {
+                src = generate_atom(ptr->source);
+                if(auto* rt = bimple::downcast<bimple::integer>(ptr->source->type)) {
+                    sty = generate_type(ptr->source->type);
+                    src_bits = rt->bits;
+                } else if(bimple::downcast<bimple::pointer>(ptr->source->type)) {
+                    sty = "i64";
+                    src_bits = 64;
+                    auto pi = new_temp();
+                    if(!code.empty()) code += "\n";
+                    code += fmt::format("{} = ptrtoint ptr {} to i64", pi, src);
+                    src = pi;
+                } else if(auto* vt =
+                              bimple::downcast<bimple::vector_type>(ptr->source->type)) {
+                    auto* ei = VERIFY(bimple::downcast<bimple::integer>(vt->element_type));
+                    src_bits = static_cast<unsigned>(vt->length * ei->bits);
+                    VERIFY(src_bits > 0, "BIT_FIELD_REF 向量來源寬度為 0");
+                    sty = fmt::format("i{}", src_bits);
+                    auto bc = new_temp();
+                    if(!code.empty()) code += "\n";
+                    code += generate_reinterpret(
+                        bc, generate_type(ptr->source->type), src, sty
+                    );
+                    src = bc;
+                } else if(auto* ag =
+                              bimple::downcast<bimple::aggregate>(ptr->source->type)) {
+                    src_bits = static_cast<unsigned>(ag->size * 8);
+                    VERIFY(src_bits > 0, "BIT_FIELD_REF 聚合來源大小為 0");
+                    sty = fmt::format("i{}", src_bits);
+                    auto bc = new_temp();
+                    if(!code.empty()) code += "\n";
+                    code += generate_reinterpret(
+                        bc, generate_type(ptr->source->type), src, sty
+                    );
+                    src = bc;
+                } else {
+                    VERIFY(false, "BIT_FIELD_REF 來源型別不支援",
+                           ptr->source->type->tag);
+                }
+            }
+            VERIFY(shift_bits + ptr->bit_width <= src_bits,
+                   "BIT_FIELD_REF 超出來源寬度",
+                   shift_bits, ptr->bit_width, src_bits);
+            if(shift_bits > 0) {
+                auto sh = new_temp();
+                if(!code.empty()) code += "\n";
+                code += fmt::format(
+                    "{} = lshr {} {}, {}", sh, sty, src, shift_bits
+                );
+                src = sh;
+            }
+            std::string rty = generate_type(ptr->type);
+            std::string res = src;
+            if(src_bits != ptr->bit_width) {
+                auto tr = new_temp();
+                if(!code.empty()) code += "\n";
+                code += fmt::format(
+                    "{} = trunc {} {} to {}", tr, sty, src, rty
+                );
+                res = tr;
+            }
+            if(!code.empty()) {
+                std::size_t start = 0;
+                while(start <= code.size()) {
+                    std::size_t end = code.find('\n', start);
+                    if(end == std::string::npos) {
+                        if(start < code.size()) pending.push_back(code.substr(start));
+                        break;
+                    }
+                    pending.push_back(code.substr(start, end - start));
+                    start = end + 1;
+                }
+            }
+            return res;
         } else if(auto* ptr = bimple::downcast<bimple::mem_ref>(atom)) {
             // 2026-12-25：巢狀 mem_ref（例如 -O0 GIMPLE 的
             // MEM[(int *)MEM[(long int *)&x]]）：先載入到暫存，指令放進
@@ -853,6 +1060,79 @@ public:
                 );
             }
         }
+        // 2026-12-26：向量逐元素轉型（GCC 自動向量化會產生
+        // `<N x i32>` → `<N x double>` 的 FLOAT_EXPR、`<N x double>` →
+        // `<N x i32>` 的 FIX_TRUNC_EXPR，以及不同寬度整數間的向量轉型）。
+        if(auto* lv = bimple::downcast<bimple::vector_type>(lhs_type)) {
+            auto* rv = bimple::downcast<bimple::vector_type>(rhs_type);
+            if(rv) {
+                VERIFY(lv->length == rv->length,
+                       "向量轉型長度不同", lv->length, rv->length);
+                std::string lty = generate_type(lhs_type);
+                std::string rty = generate_type(rhs_type);
+                auto* l_int = bimple::downcast<bimple::integer>(
+                    lv->element_type
+                );
+                auto* r_int = bimple::downcast<bimple::integer>(
+                    rv->element_type
+                );
+                auto* l_real = bimple::downcast<bimple::real>(lv->element_type);
+                auto* r_real = bimple::downcast<bimple::real>(rv->element_type);
+                if(l_int && r_int) {
+                    if(l_int->bits == r_int->bits) {
+                        return fmt::format(
+                            "{} = or {} {}, zeroinitializer", lhs, rty, rhs
+                        );
+                    } else if(l_int->bits < r_int->bits) {
+                        return fmt::format(
+                            "{} = trunc {} {} to {}", lhs, rty, rhs, lty
+                        );
+                    } else {
+                        return fmt::format(
+                            "{} = {} {} {} to {}",
+                            lhs,
+                            r_int->is_unsigned ? "zext" : "sext",
+                            rty,
+                            rhs,
+                            lty
+                        );
+                    }
+                }
+                if(l_real && r_real) {
+                    if(l_real->bits == r_real->bits) {
+                        return fmt::format("{} = freeze {} {}", lhs, rty, rhs);
+                    } else if(l_real->bits < r_real->bits) {
+                        return fmt::format(
+                            "{} = fptrunc {} {} to {}", lhs, rty, rhs, lty
+                        );
+                    } else {
+                        return fmt::format(
+                            "{} = fpext {} {} to {}", lhs, rty, rhs, lty
+                        );
+                    }
+                }
+                if(l_real && r_int) {
+                    return fmt::format(
+                        "{} = {}itofp {} {} to {}",
+                        lhs,
+                        r_int->is_unsigned ? "ui" : "si",
+                        rty,
+                        rhs,
+                        lty
+                    );
+                }
+                if(l_int && r_real) {
+                    return fmt::format(
+                        "{} = fpto{}i {} {} to {}",
+                        lhs,
+                        l_int->is_unsigned ? "u" : "s",
+                        rty,
+                        rhs,
+                        lty
+                    );
+                }
+            }
+        }
         // 2026-12-25：聚合型別（struct／union／陣列）同大小複製。
         if(bimple::downcast<bimple::aggregate>(lhs_type) &&
            bimple::downcast<bimple::aggregate>(rhs_type)) {
@@ -1079,11 +1359,18 @@ public:
                 } else {
                     auto bit_width = [] (const std::unique_ptr<bimple::type>& t) -> uint64_t {
                         if(auto* it = bimple::downcast<bimple::integer>(t)) return it->bits;
+                        if(auto* rt = bimple::downcast<bimple::real>(t)) return rt->bits;
                         if(auto* vt = bimple::downcast<bimple::vector_type>(t)) {
                             if(auto* ei = bimple::downcast<bimple::integer>(vt->element_type)) {
                                 return uint64_t(vt->length) * ei->bits;
                             }
                         }
+                        // 2026-12-25：struct／union（例如核心的 kid_t 聯合型別）在
+                        // LLVM IR 是 [N x i8]，位元寬度 = 位元組數 * 8。
+                        if(auto* ag = bimple::downcast<bimple::aggregate>(t)) {
+                            return uint64_t(ag->size) * 8;
+                        }
+                        if(bimple::downcast<bimple::pointer>(t)) return 64;
                         return 0;
                     };
                     uint64_t lb = bit_width(assignment->lhs->type);
@@ -1091,7 +1378,7 @@ public:
                     VERIFY(lb != 0 && lb == rb,
                            "VIEW_CONVERT_EXPR 兩側型別寬度不同",
                            lb, rb);
-                    code = fmt::format("{} = bitcast {} {} to {}", res, rty, rhs, ty);
+                    code = generate_reinterpret(res, rty, rhs, ty);
                 }
                 if(auto* mem = bimple::downcast<bimple::mem_ref>(assignment->lhs)) {
                     return code + "\n" + generate_memref_store(mem, res, assignment->lhs->type);
@@ -1271,8 +1558,22 @@ public:
                     );
                     rty = fmt::format("i{}", src_bits);
                     auto bc = new_temp();
-                    code = fmt::format(
-                        "{} = bitcast {} {} to {}",
+                    code = generate_reinterpret(
+                        bc, generate_type(assignment->rhs->type), src, rty
+                    );
+                    src = bc;
+                } else if(auto* ag =
+                              bimple::downcast<bimple::aggregate>(assignment->rhs->type)) {
+                    // 2026-12-26：GCC 最佳化器也會對 struct／union 做 BIT_FIELD_REF。
+                    src_bits = static_cast<unsigned>(ag->size * 8);
+                    VERIFY(
+                        src_bits > 0 && src_bits <= 128,
+                        "BIT_FIELD_REF 聚合來源寬度不支援",
+                        src_bits
+                    );
+                    rty = fmt::format("i{}", src_bits);
+                    auto bc = new_temp();
+                    code = generate_reinterpret(
                         bc, generate_type(assignment->rhs->type), src, rty
                     );
                     src = bc;
@@ -1759,6 +2060,71 @@ public:
         // 的兩個運算元同寬，依 clang 的做法把計數 zext 或 trunc 成左運算元寬度。
         if(assignment->op == bimple::operators::lshift ||
            assignment->op == bimple::operators::rshift) {
+            // 2026-12-26：向量移位（例如 GCC 自動向量化把 x / 1024 變成
+            // `<N x i32> >> 10`）。LLVM 要求兩個運算元同型別，純量移位計數
+            // 要先 splat 成向量；元素寬度不同時先做元素轉型。
+            if(auto* l_vec = bimple::downcast<bimple::vector_type>(assignment->rhs1->type)) {
+                auto* l_elem =
+                    VERIFY(bimple::downcast<bimple::integer>(l_vec->element_type));
+                std::string code;
+                std::string count;
+                if(auto* r_vec =
+                       bimple::downcast<bimple::vector_type>(assignment->rhs2->type)) {
+                    VERIFY(r_vec->length == l_vec->length,
+                           "向量移位左右長度不同", l_vec->length, r_vec->length);
+                    auto* r_elem =
+                        VERIFY(bimple::downcast<bimple::integer>(r_vec->element_type));
+                    count = rhs2;
+                    if(r_elem->bits != l_elem->bits) {
+                        auto tmp = new_temp();
+                        code += generate_conversion(
+                            tmp, assignment->rhs1->type, rhs2, assignment->rhs2->type
+                        ) + "\n";
+                        count = tmp;
+                    }
+                } else {
+                    auto* r_int =
+                        VERIFY(bimple::downcast<bimple::integer>(assignment->rhs2->type));
+                    std::string scalar = rhs2;
+                    if(r_int->bits != l_elem->bits) {
+                        auto tmp = new_temp();
+                        code += generate_conversion(
+                            tmp, l_vec->element_type, rhs2, assignment->rhs2->type
+                        ) + "\n";
+                        scalar = tmp;
+                    }
+                    std::string ety = generate_type(l_vec->element_type);
+                    std::string vty = generate_type(assignment->rhs1->type);
+                    std::string mty = fmt::format("<{} x i32>", l_vec->length);
+                    auto ins = new_temp();
+                    auto spl = new_temp();
+                    code += fmt::format(
+                        "{} = insertelement {} poison, {} {}, i32 0\n",
+                        ins, vty, ety, scalar
+                    );
+                    code += fmt::format(
+                        "{} = shufflevector {} {}, {} poison, {} zeroinitializer\n",
+                        spl, vty, ins, vty, mty
+                    );
+                    count = spl;
+                }
+                auto res = new_temp();
+                code += fmt::format(
+                    "{} = {} {} {}, {}",
+                    res,
+                    generate_llvm_op(assignment->op, assignment->rhs1->type),
+                    ty,
+                    rhs1,
+                    count
+                );
+                if(auto* mem = bimple::downcast<bimple::mem_ref>(assignment->lhs)) {
+                    return code + generate_memref_store(mem, res, assignment->rhs1->type);
+                }
+                std::string lhs_atom = generate_atom(assignment->lhs);
+                return code + generate_conversion(
+                    lhs_atom, assignment->lhs->type, res, assignment->rhs1->type
+                );
+            }
             auto* l_int = VERIFY(bimple::downcast<bimple::integer>(assignment->rhs1->type));
             auto* r_int = VERIFY(bimple::downcast<bimple::integer>(assignment->rhs2->type));
             if(l_int->bits != r_int->bits) {
@@ -2326,7 +2692,118 @@ public:
             generate_conversion(lhs, assignment->lhs->type, res, assignment->rhs1->type);
     }
 
+    std::string generate_spaceship_assignment(const bimple::binary_assignment* assignment) {
+        // 2026-12-25：GCC 的 .SPACESHIP (a, b, hint)：回傳 -1（a < b）、
+        // 0（a == b）、1（a > b）；浮點數的 unordered（NaN）為 2。
+        std::string a = generate_atom(assignment->rhs1);
+        std::string b = generate_atom(assignment->rhs2);
+        std::string ty = generate_type(assignment->rhs1->type);
+        std::string rty = generate_type(assignment->lhs->type);
+        VERIFY(bimple::downcast<bimple::integer>(assignment->lhs->type) != nullptr,
+               "SPACESHIP 的結果型別必須是整數", *assignment->lhs->type);
+        std::string gt = new_temp();
+        std::string lt = new_temp();
+        std::string res = new_temp();
+        std::string code;
+        if(auto* it = bimple::downcast<bimple::integer>(assignment->rhs1->type)) {
+            std::string gt_v = new_temp();
+            std::string lt_v = new_temp();
+            code = join({
+                fmt::format(
+                    "{} = icmp {} {} {}, {}",
+                    gt, it->is_unsigned ? "ugt" : "sgt", ty, a, b
+                ),
+                fmt::format(
+                    "{} = icmp {} {} {}, {}",
+                    lt, it->is_unsigned ? "ult" : "slt", ty, a, b
+                ),
+                fmt::format("{} = zext i1 {} to {}", gt_v, gt, rty),
+                fmt::format("{} = zext i1 {} to {}", lt_v, lt, rty),
+                fmt::format("{} = sub {} {}, {}", res, rty, gt_v, lt_v),
+            }, '\n');
+        } else if(bimple::downcast<bimple::real>(assignment->rhs1->type)) {
+            std::string uno = new_temp();
+            std::string r_gt = new_temp();
+            std::string r_lt = new_temp();
+            code = join({
+                fmt::format("{} = fcmp ogt {} {}, {}", gt, ty, a, b),
+                fmt::format("{} = fcmp olt {} {}, {}", lt, ty, a, b),
+                fmt::format("{} = fcmp uno {} {}, {}", uno, ty, a, b),
+                fmt::format(
+                    "{} = select i1 {}, {} 1, {} 0", r_gt, gt, rty, rty
+                ),
+                fmt::format(
+                    "{} = select i1 {}, {} -1, {} {}", r_lt, lt, rty, rty, r_gt
+                ),
+                fmt::format(
+                    "{} = select i1 {}, {} 2, {} {}", res, uno, rty, rty, r_lt
+                ),
+            }, '\n');
+        } else {
+            VERIFY(false, "SPACESHIP 不支援此型別", assignment->rhs1->type->tag);
+            __builtin_unreachable();
+        }
+        return emit_result_to_lhs(assignment, code, res, assignment->lhs->type);
+    }
+
     std::string generate_ternary_assignment(const bimple::ternary_assignment* assignment) {
+        // 2026-12-26：VEC_PERM_EXPR → LLVM shufflevector。GCC 的遮罩元素是
+        // 串接兩個輸入向量的索引（0..2N-1），與 LLVM shufflevector 相同。
+        // GCC 的遮罩型別通常是 <N x i64>，LLVM 要求 <K x i32>。
+        if(assignment->op == bimple::operators::vec_perm) {
+            VERIFY(bimple::downcast<bimple::vector_type>(assignment->cond->type));
+            std::string aty = generate_type(assignment->cond->type);
+            std::string a = generate_atom(assignment->cond);
+            std::string b = generate_atom(assignment->true_value);
+            std::string pre;
+            if(*assignment->cond->type != *assignment->true_value->type) {
+                VERIFY(assignment->cond->type->size == assignment->true_value->type->size,
+                       "VEC_PERM_EXPR 兩輸入向量大小不同",
+                       assignment->cond->type->size,
+                       assignment->true_value->type->size);
+                auto bt = new_temp();
+                pre = generate_reinterpret(
+                          bt,
+                          generate_type(assignment->true_value->type),
+                          b,
+                          aty
+                      ) +
+                      "\n";
+                b = bt;
+            }
+            auto* mask_vc =
+                VERIFY(bimple::downcast<bimple::vector_constant>(assignment->false_value));
+            std::string mask = "<";
+            for(std::size_t i = 0; i < mask_vc->elements.size(); i++) {
+                auto* ic =
+                    VERIFY(bimple::downcast<bimple::integer_constant>(mask_vc->elements[i]));
+                if(i) mask += ", ";
+                int64_t v = static_cast<int64_t>(ic->value);
+                // 負值在 GCC 表示未定義的 lane；LLVM 不接受負索引，改用 0。
+                if(v < 0) v = 0;
+                mask += fmt::format("i32 {}", v);
+            }
+            mask += ">";
+            std::string mask_ty = fmt::format("<{} x i32>", mask_vc->elements.size());
+            auto res = new_temp();
+            std::string code = pre + fmt::format(
+                "{} = shufflevector {} {}, {} {}, {} {}",
+                res,
+                aty,
+                a,
+                aty,
+                b,
+                mask_ty,
+                mask
+            );
+            if(auto* mem = bimple::downcast<bimple::mem_ref>(assignment->lhs)) {
+                return code + "\n" +
+                    generate_memref_store(mem, res, assignment->cond->type);
+            }
+            std::string lhs = generate_atom(assignment->lhs);
+            return code + "\n" +
+                generate_conversion(lhs, assignment->lhs->type, res, assignment->cond->type);
+        }
         std::string cond_val;
         if(assignment->cond_is_comparison) {
             auto cmp = new_temp();
@@ -2564,6 +3041,8 @@ public:
             case bimple::operators::uaddc:
             case bimple::operators::usubc:
                 return generate_uaddc_assignment(assignment);
+            case bimple::operators::spaceship:
+                return generate_spaceship_assignment(assignment);
             case bimple::operators::lt:
             case bimple::operators::gt:
             case bimple::operators::lteq:
@@ -2964,6 +3443,84 @@ public:
     }
 
     // 2026-12-25：GIMPLE_ASM → LLVM inline asm。
+    static long long asm_edge_key(int src, int dst) {
+        return (static_cast<long long>(src) << 32) |
+               static_cast<unsigned int>(dst);
+    }
+
+    // 2026-12-26：掃描函式內所有 asm goto，預先配置：
+    //  - 每個變數輸出的 alloca（trampoline 寫、使用端讀）
+    //  - 每條邊（fallthrough 與每個 label）的 trampoline 標籤
+    void prepare_asm_goto(const bimple::function& fn) {
+        asm_trampolines.clear();
+        asm_tramp_by_edge.clear();
+        asm_block_labels.clear();
+        asm_output_slots.clear();
+        asm_stmt_bb.clear();
+        bb_prelude.clear();
+        for(const auto& bb : fn.basic_blocks) {
+            if(bb.statements.empty()) continue;
+            auto* as = bimple::downcast<bimple::asm_stmt>(bb.statements.back());
+            if(!as || !as->is_goto) continue;
+            asm_stmt_bb[as] = bb.index;
+            if(as->outputs.empty()) continue;
+            for(const auto& o : as->outputs) {
+                if(bimple::downcast<bimple::mem_ref>(o.value)) continue;
+                if(bimple::downcast<bimple::hard_register>(o.value)) continue;
+                auto* var = bimple::downcast<bimple::variable>(o.value);
+                if(!var) continue;
+                if(asm_output_slots.contains(var->name)) continue;
+                auto slot = new_temp();
+                std::string ty = generate_type(var->type);
+                allocas.push_back(fmt::format(
+                    "{} = alloca {}, align 16", slot, ty
+                ));
+                asm_output_slots[var->name] = { slot, ty };
+            }
+            std::vector<int> targets;
+            targets.push_back(as->fallthrough_target);
+            for(int t : as->label_targets) targets.push_back(t);
+            int k = 0;
+            for(int target : targets) {
+                std::string label = fmt::format("asmbb{}_{}", bb.index, k++);
+                asm_trampolines[label].target_bb = target;
+                asm_tramp_by_edge[asm_edge_key(bb.index, target)].push_back(label);
+                asm_block_labels[bb.index].push_back(label);
+            }
+        }
+    }
+
+    // 2026-12-26：把一個多行字串拆成數行，放入向量。
+    static void append_lines(std::vector<std::string>& dst, const std::string& code) {
+        std::size_t start = 0;
+        while(start <= code.size()) {
+            std::size_t end = code.find('\n', start);
+            if(end == std::string::npos) {
+                if(start < code.size()) dst.push_back(code.substr(start));
+                break;
+            }
+            dst.push_back(code.substr(start, end - start));
+            start = end + 1;
+        }
+    }
+
+    // 2026-12-26：inline asm 的直接暫存器運算元若型別是聚合（struct／union 在
+    // LLVM IR 以 [N x i8] 表示、complex 以 { ... } 表示），LLVM 後端會報
+    // "Unsupported asm: input constraint with a matching output constraint of
+    // incompatible type!"。clang 的做法是把這類運算元轉成同大小的整數
+    // （例如 8 位元組的 pmd_t → i64），所以這裡也改用整數型別，值再經由
+    // generate_reinterpret 轉換。
+    std::string asm_operand_llvm_type(const std::unique_ptr<bimple::type>& type) {
+        std::string ty = generate_type(type);
+        if(!ty.empty() && (ty.front() == '[' || ty.front() == '{')) {
+            VERIFY(type->size > 0 && type->size <= 16,
+                   "inline asm 聚合運算元大小不支援（只支援 1–16 bytes）",
+                   type->size);
+            return fmt::format("i{}", type->size * 8);
+        }
+        return ty;
+    }
+
     std::string generate_asm(const bimple::asm_stmt* a) {
         std::string tpl = translate_asm_template(a);
         std::vector<std::string> constraints;
@@ -2981,20 +3538,37 @@ public:
             std::string body = translate_asm_constraint(o.constraint, &lead);
             VERIFY(lead == '=' || lead == '+', "asm 輸出 constraint 必須以 = 或 + 開頭", o.constraint);
             if(auto* hr = bimple::downcast<bimple::hard_register>(o.value)) {
-                // 2026-12-25：硬體暫存器運算元直接使用實體暫存器 constraint
-                // （與 clang 相同，例如 `={rsp}`）。
-                constraints.push_back("={" + hr->name + "}");
+                // 2026-12-26：current_stack_pointer（asm("rsp")）是 GCC 的
+                // ASM_CALL_CONSTRAINT，只表示 asm 內含 call、不是真的要把 rsp
+                // 當成可寫輸出。若輸出 `={rsp}`，LLVM 會產生多餘的 rsp 存還指令，
+                // 讓 objtool 的 CFA 追蹤失敗（unknown CFA base reg -1）。
+                // 比照其他一般輸出使用暫存器 constraint，並在寫回結果時略過 rsp。
+                if(hr->name == "rsp") {
+                    constraints.push_back("=r");
+                } else {
+                    // 其他硬體暫存器維持實體暫存器 constraint（例如 `={ax}`）。
+                    constraints.push_back("={" + hr->name + "}");
+                }
                 result_outputs.push_back(i);
                 continue;
             }
             if(asm_constraint_allows_memory(o.constraint)) {
                 constraints.push_back("=*" + body);
                 std::string addr;
-                if(bimple::downcast<bimple::variable>(o.value)) {
-                    addr = new_temp();
-                    std::string ty = generate_type(o.value->type);
-                    allocas.push_back(fmt::format("{} = alloca {}, align 16", addr, ty));
-                    indirect_ssa_slots.emplace_back(i, addr);
+                if(auto* var = bimple::downcast<bimple::variable>(o.value)) {
+                    // 2026-12-26：asm goto 的輸出已在 prepare_asm_goto 配好
+                    // alloca（使用端直接從該位置載入）；其他 asm 維持原本做法。
+                    if(auto it = asm_output_slots.find(var->name);
+                       it != asm_output_slots.end()) {
+                        addr = it->second.slot;
+                    } else {
+                        addr = new_temp();
+                        std::string ty = generate_type(o.value->type);
+                        allocas.push_back(fmt::format(
+                            "{} = alloca {}, align 16", addr, ty
+                        ));
+                        indirect_ssa_slots.emplace_back(i, addr);
+                    }
                 } else {
                     addr = generate_asm_operand_address(o.value);
                 }
@@ -3008,7 +3582,16 @@ public:
             char lead = 0;
             std::string body = translate_asm_constraint(in.constraint, &lead);
             if(auto* hr = bimple::downcast<bimple::hard_register>(in.value)) {
-                constraints.push_back("{" + hr->name + "}");
+                if(hr->name == "rsp") {
+                    // 2026-12-26：保留原本的 matching constraint（例如 "1"）以對應
+                    // 同編號、已改成 "=r" 的輸出；若不是 matching constraint，
+                    // 則沿用一般暫存器 constraint。運算元值會用 read_register 讀 rsp。
+                    std::string c = translate_asm_constraint(in.constraint, &lead);
+                    if(c.empty()) c = "r";
+                    constraints.push_back(c);
+                } else {
+                    constraints.push_back("{" + hr->name + "}");
+                }
                 args.push_back(fmt::format(
                     "{} {}", generate_type(in.value->type), generate_atom(in.value)
                 ));
@@ -3024,7 +3607,18 @@ public:
                 std::string val = is_pointer_type(in.value->type)
                     ? generate_pointer_atom(in.value)
                     : generate_atom(in.value);
-                args.push_back(fmt::format("{} {}", generate_type(in.value->type), val));
+                std::string orig_ty = generate_type(in.value->type);
+                std::string op_ty = asm_operand_llvm_type(in.value->type);
+                if(op_ty != orig_ty) {
+                    // 2026-12-26：聚合型別不能直接當 asm 暫存器運算元，先轉整數。
+                    auto conv = new_temp();
+                    append_lines(
+                        pending,
+                        generate_reinterpret(conv, orig_ty, val, op_ty)
+                    );
+                    val = conv;
+                }
+                args.push_back(fmt::format("{} {}", op_ty, val));
             }
         }
         if(a->is_goto) {
@@ -3062,10 +3656,32 @@ public:
         // 保守起見統一用 sideeffect，避免被 LLVM 刪掉或重排（與 GCC 實務一致）。
         std::string sideeffect = "sideeffect ";
         std::string tpl_escaped = wyrm_globals::llvm_c_string(tpl);
+        // 2026-12-26：asm goto 的目標：若 prepare_asm_goto 已為此 asm 建立
+        // trampoline，callbr 跳到 trampoline（先在該邊把輸出存進 alloca），
+        // 再由 trampoline 跳到原始目標區塊。
+        std::vector<std::string> goto_labels;
+        if(a->is_goto) {
+            auto it_bb = asm_stmt_bb.find(a);
+            if(it_bb != asm_stmt_bb.end() && !a->outputs.empty()) {
+                auto it = asm_block_labels.find(it_bb->second);
+                if(it != asm_block_labels.end()) goto_labels = it->second;
+            }
+        }
+        bool use_trampolines = a->is_goto && !goto_labels.empty();
+        std::string fall_label = use_trampolines
+            ? goto_labels[0]
+            : llvm_bb(a->fallthrough_target);
         std::string label_list;
-        for(size_t i = 0; i < a->label_targets.size(); i++) {
-            if(i) label_list += ", ";
-            label_list += "label %" + llvm_bb(a->label_targets[i]);
+        if(use_trampolines) {
+            for(size_t i = 1; i < goto_labels.size(); i++) {
+                if(!label_list.empty()) label_list += ", ";
+                label_list += "label %" + goto_labels[i];
+            }
+        } else {
+            for(size_t i = 0; i < a->label_targets.size(); i++) {
+                if(i) label_list += ", ";
+                label_list += "label %" + llvm_bb(a->label_targets[i]);
+            }
         }
         auto emit_indirect_ssa_outputs = [&](std::vector<std::string>& lines) {
             for(const auto& [idx, slot] : indirect_ssa_slots) {
@@ -3078,18 +3694,17 @@ public:
             }
         };
         if(result_outputs.empty()) {
-            std::vector<std::string> post_lines;
-            emit_indirect_ssa_outputs(post_lines);
             if(a->is_goto) {
-                std::string call = fmt::format(
+                // 沒有暫存器輸出：記憶體輸出由 asm 直接寫入目標位址／alloca，
+                // 使用端再從 alloca 載入，因此不需要在邊上轉存。
+                return fmt::format(
                     "callbr void asm {}\"{}\", \"{}\"({}) to label %{} [{}]",
                     sideeffect, tpl_escaped, cons, arg_str,
-                    llvm_bb(a->fallthrough_target), label_list
+                    fall_label, label_list
                 );
-                auto& pre = bb_prelude[a->fallthrough_target];
-                for(const auto& line : post_lines) pre.push_back(line);
-                return call;
             }
+            std::vector<std::string> post_lines;
+            emit_indirect_ssa_outputs(post_lines);
             std::string code = fmt::format(
                 "call void asm {}\"{}\", \"{}\"({})",
                 sideeffect, tpl_escaped, cons, arg_str
@@ -3099,7 +3714,7 @@ public:
         }
         std::vector<std::string> out_types;
         for(size_t idx : result_outputs) {
-            out_types.push_back(generate_type(a->outputs[idx].value->type));
+            out_types.push_back(asm_operand_llvm_type(a->outputs[idx].value->type));
         }
         std::string agg_type;
         if(out_types.size() > 1) {
@@ -3110,16 +3725,6 @@ public:
             }
             agg += "}";
             agg_type = agg;
-        }
-        if(a->is_goto && out_types.size() == 1 &&
-           !bimple::downcast<bimple::mem_ref>(a->outputs[result_outputs[0]].value)) {
-            // 單一 SSA 輸出：直接讓 callbr 的結果成為該 SSA 名稱。
-            std::string dest = generate_atom(a->outputs[result_outputs[0]].value);
-            return fmt::format(
-                "{} = callbr {} asm {}\"{}\", \"{}\"({}) to label %{} [{}]",
-                dest, out_types[0], sideeffect, tpl_escaped, cons, arg_str,
-                llvm_bb(a->fallthrough_target), label_list
-            );
         }
         std::string res_tmp = new_temp();
         std::string ret_type = out_types.size() == 1 ? out_types[0] : agg_type;
@@ -3134,10 +3739,23 @@ public:
                     ));
                     val = ex;
                 }
+                // 2026-12-26：把 asm 回傳的整數型別轉回原始（可能是聚合）型別。
+                std::string orig_ty = generate_type(o.value->type);
+                if(out_types[k] != orig_ty) {
+                    auto conv = new_temp();
+                    append_lines(
+                        lines,
+                        generate_reinterpret(conv, out_types[k], val, orig_ty)
+                    );
+                    val = conv;
+                }
                 if(auto* mem = bimple::downcast<bimple::mem_ref>(o.value)) {
                     lines.push_back(generate_memref_store(mem, val, o.value->type));
                 } else if(auto* hr = bimple::downcast<bimple::hard_register>(o.value)) {
-                    lines.push_back(generate_hard_register_write(hr, val));
+                    // 2026-12-26：rsp 只讀不寫（ASM_CALL_CONSTRAINT）。
+                    if(hr->name != "rsp") {
+                        lines.push_back(generate_hard_register_write(hr, val));
+                    }
                 } else {
                     std::string dest = generate_atom(o.value);
                     lines.push_back(generate_conversion(dest, o.value->type, val, o.value->type));
@@ -3148,11 +3766,64 @@ public:
             std::string call = fmt::format(
                 "{} = callbr {} asm {}\"{}\", \"{}\"({}) to label %{} [{}]",
                 res_tmp, ret_type, sideeffect, tpl_escaped, cons, arg_str,
-                llvm_bb(a->fallthrough_target), label_list
+                fall_label, label_list
             );
-            auto& pre = bb_prelude[a->fallthrough_target];
-            emit_result_stores(pre);
-            emit_indirect_ssa_outputs(pre);
+            if(use_trampolines) {
+                for(const auto& label : goto_labels) {
+                    auto& pre = asm_trampolines[label].prelude;
+                    for(size_t k = 0; k < result_outputs.size(); k++) {
+                        const auto& o = a->outputs[result_outputs[k]];
+                        std::string val = res_tmp;
+                        if(result_outputs.size() > 1) {
+                            auto ex = new_temp();
+                            pre.push_back(fmt::format(
+                                "{} = extractvalue {} {}, {}",
+                                ex, agg_type, res_tmp, k
+                            ));
+                            val = ex;
+                        }
+                        // 2026-12-26：把 asm 回傳的整數型別轉回原始（可能是聚合）型別。
+                        std::string orig_ty = generate_type(o.value->type);
+                        if(out_types[k] != orig_ty) {
+                            auto conv = new_temp();
+                            append_lines(
+                                pre,
+                                generate_reinterpret(conv, out_types[k], val, orig_ty)
+                            );
+                            val = conv;
+                        }
+                        if(auto* mem = bimple::downcast<bimple::mem_ref>(o.value)) {
+                            append_lines(pre, generate_memref_store(
+                                mem, val, o.value->type
+                            ));
+                        } else if(auto* hr =
+                                      bimple::downcast<bimple::hard_register>(o.value)) {
+                            // 2026-12-26：rsp 只讀不寫。
+                            if(hr->name != "rsp") {
+                                append_lines(pre, generate_hard_register_write(hr, val));
+                            }
+                        } else if(auto* var =
+                                      bimple::downcast<bimple::variable>(o.value)) {
+                            auto it = asm_output_slots.find(var->name);
+                            VERIFY(it != asm_output_slots.end(),
+                                   "asm goto 輸出缺少儲存位置", var->name);
+                            pre.push_back(fmt::format(
+                                "store {} {}, ptr {}, align 1",
+                                it->second.type, val, it->second.slot
+                            ));
+                        } else {
+                            std::string dest = generate_atom(o.value);
+                            append_lines(pre, generate_conversion(
+                                dest, o.value->type, val, o.value->type
+                            ));
+                        }
+                    }
+                }
+            } else {
+                auto& pre = bb_prelude[a->fallthrough_target];
+                emit_result_stores(pre);
+                emit_indirect_ssa_outputs(pre);
+            }
             return call;
         }
         std::string call = fmt::format(
@@ -3215,6 +3886,35 @@ public:
                         "call void @llvm.prefetch(ptr {}, i32 {}, i32 {}, i32 1)",
                         p0, p1, p2
                     );
+                }
+                if(fn_addr->name == "wyrm.dwarf_cfa") {
+                    // 2026-12-26：__builtin_dwarf_cfa() → DWARF CFA（呼叫點前
+                    // caller 的 %rsp，x86-64 上等於函式入口 %rsp + 8）。
+                    // llvm.frameaddress(0) 在 x86-64 會強制建立 frame pointer
+                    // （push %rbp; mov %rsp, %rbp），回傳 %rbp = 入口 %rsp - 8，
+                    // 因此 CFA = %rbp + 16。
+                    wyrm_globals::external_decls.emplace(
+                        "llvm.frameaddress",
+                        "declare ptr @llvm.frameaddress(i32 immarg)"
+                    );
+                    auto fa = new_temp();
+                    auto cfa = new_temp();
+                    std::string code = fmt::format(
+                        "{} = call noundef ptr @llvm.frameaddress(i32 0)\n"
+                        "{} = getelementptr inbounds i8, ptr {}, i64 16",
+                        fa, cfa, fa
+                    );
+                    if(!ptr->lhs || bimple::downcast<bimple::void_type>(ftype->return_type)) {
+                        return code;
+                    }
+                    if(auto* mem = bimple::downcast<bimple::mem_ref>(ptr->lhs)) {
+                        return code + "\n" +
+                            generate_memref_store(mem, cfa, ftype->return_type);
+                    }
+                    std::string lhs = generate_atom(ptr->lhs);
+                    std::string lhs_ty = generate_type(ptr->lhs->type);
+                    return code + "\n" +
+                        generate_reinterpret(lhs, "ptr", cfa, lhs_ty);
                 }
             }
             auto args = format_list(
@@ -3311,6 +4011,7 @@ public:
 
     std::string generate_phi(
         const bimple::phi& phi,
+        int bb_index,
         const std::unordered_map<int, int>& pred_counts,
         std::unordered_map<int, std::vector<std::string>>& late_instructions
     ) {
@@ -3319,9 +4020,42 @@ public:
         // GIMPLE 若有重複參數就照原樣，否則依 pred_counts 重複該值。
         std::unordered_map<int, int> existing;
         for(const auto& pair : phi.values) existing[pair.first]++;
+        std::unordered_map<int, int> occurrence;
         std::vector<std::string> entries;
         for(const auto& pair : phi.values) {
             const auto& [src, val] = pair;
+            // 2026-12-26：來源是 asm goto 區塊時，實際的 LLVM 前驅是該邊的
+            // trampoline；PHI 輸入值的計算指令也要放在 trampoline 裡
+            // （在輸出存進 alloca 之後）。
+            auto tramp_it = asm_tramp_by_edge.find(asm_edge_key(src, bb_index));
+            if(tramp_it != asm_tramp_by_edge.end()) {
+                const auto& labels = tramp_it->second;
+                int reps = (existing[src] == 1)
+                    ? static_cast<int>(labels.size())
+                    : 1;
+                int base = (existing[src] == 1)
+                    ? 0
+                    : std::min(
+                        occurrence[src]++,
+                        static_cast<int>(labels.size()) - 1
+                    );
+                VERIFY(base + reps <= static_cast<int>(labels.size()),
+                       "asm goto 邊上的 PHI 輸入數量超過邊數");
+                for(int r = 0; r < reps; r++) {
+                    const std::string& label = labels[base + r];
+                    pending.clear();
+                    std::string val_str = is_pointer_type(phi.result.type)
+                        ? generate_pointer_atom(val)
+                        : generate_atom(val);
+                    if(!pending.empty()) {
+                        auto& dst = asm_trampolines[label].late;
+                        for(auto& line : pending) dst.push_back(std::move(line));
+                        pending.clear();
+                    }
+                    entries.push_back(fmt::format("[ {}, %{} ]", val_str, label));
+                }
+                continue;
+            }
             pending.clear();
             std::string val_str = is_pointer_type(phi.result.type)
                 ? generate_pointer_atom(val)
@@ -3455,6 +4189,9 @@ public:
     // }
 
     std::string generate(const bimple::function& fn) {
+        // 2026-12-26：先掃描 asm goto，配置輸出 alloca 與 trampoline 標籤，
+        // 後續 PHI 階段與述句階段都會用到。
+        prepare_asm_goto(fn);
         std::string sig;
         // 2026-12-25：void 回傳不可帶 noundef（LLVM 不接受 noundef void）。
         if(bimple::downcast<bimple::void_type>(fn.return_type)) {
@@ -3499,6 +4236,41 @@ public:
             // LLVM IR 的 nocf_check 是 enum attribute，不加引號。
             sig += " nocf_check";
         }
+        // 2026-12-26：直接餵 .ll 給 clang 時，以下函式屬性不會由 C 前端自動加上，
+        // 必須依 GCC 實際生效的選項與函式屬性自行輸出。
+        if(wyrm_globals::no_red_zone) {
+            sig += " noredzone";
+        }
+        if(wyrm_globals::function_return_thunk_extern) {
+            sig += " fn_ret_thunk_extern";
+        }
+        // 2026-12-26：逐函式 LLVM target-features（例如 amdgpu display 的 FPU
+        // 函式在模組層 -mno-sse 的基準上啟用 +sse,+sse2,+x87）。
+        if(!fn.target_features.empty()) {
+            sig += fmt::format(
+                " \"target-features\"=\"{}\"", fn.target_features
+            );
+        }
+        if(!fn.no_stack_protector) {
+            switch(wyrm_globals::stack_protect_mode) {
+                case 1: sig += " ssp"; break;
+                case 2: sig += " sspreq"; break;
+                case 3: sig += " sspstrong"; break;
+                case 4:
+                    if(fn.stack_protect) sig += " ssp";
+                    break;
+                default: break;
+            }
+        }
+        if(!fn.no_instrument_function && wyrm_globals::profile_fentry) {
+            sig += " \"fentry-call\"=\"true\"";
+            if(wyrm_globals::record_mcount) {
+                sig += " \"mrecord-mcount\"";
+            }
+        }
+        // 2026-12-26：核心以 -fno-asynchronous-unwind-tables 建置，C 函式也
+        // 不會拋例外；加上 nounwind 才不會生成 .eh_frame。
+        sig += " nounwind";
         if(!fn.section.empty()) {
             sig += fmt::format(
                 " section \"{}\"", wyrm_globals::llvm_c_string(fn.section)
@@ -3539,7 +4311,7 @@ public:
                 ? pc_it->second : empty_counts;
             for(const auto& phi : bb.phis) {
                 pending.clear();
-                lines.push_back(generate_phi(phi, counts, late_instructions));
+                lines.push_back(generate_phi(phi, bb.index, counts, late_instructions));
                 pending.clear();
             }
             phi_lines_by_bb[bb.index] = std::move(lines);
@@ -3595,6 +4367,19 @@ public:
             }
             code += indent(generate_terminator(bb), 4, ' ') + "\n";
         }
+        // 2026-12-26：輸出 asm goto 的 trampoline 區塊（輸出轉存 + 跳到原目標）。
+        for(const auto& [label, tramp] : asm_trampolines) {
+            code += fmt::format("{}:\n", label);
+            for(const auto& line : tramp.prelude) {
+                code += indent(line, 4, ' ') + "\n";
+            }
+            for(const auto& line : tramp.late) {
+                code += indent(line, 4, ' ') + "\n";
+            }
+            code += indent(fmt::format(
+                "br label %{}", llvm_bb(tramp.target_bb)
+            ), 4, ' ') + "\n";
+        }
         // 2026-12-25：allocas 在生成述句時才被發現，全部產生後插入 entry block 開頭。
         if(!allocas.empty()) {
             std::string alloca_code;
@@ -3616,6 +4401,12 @@ public:
         globals.clear();
         allocas.clear();
         local_addrs.clear();
+        bb_prelude.clear();
+        asm_trampolines.clear();
+        asm_tramp_by_edge.clear();
+        asm_block_labels.clear();
+        asm_output_slots.clear();
+        asm_stmt_bb.clear();
         return prefix + sig + code + fmt::format("}}\n");
     }
 
