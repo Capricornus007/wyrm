@@ -3196,7 +3196,9 @@ public:
             constraints[idx] = in.constraint;
             idx++;
         }
-        const size_t total_operands = idx;
+        // asm goto 的 label 在 LLVM callbr 中也是編號運算元（%l3／%l4），
+        // 必須計入上限，否則會被誤判成字面暫存器。
+        const size_t total_operands = idx + (a->is_goto ? a->label_targets.size() : 0);
         auto is_mask_operand = [&](const std::string& num) -> bool {
             size_t n = 0;
             for(char ch : num) n = n * 10 + size_t(ch - '0');
