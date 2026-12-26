@@ -3196,42 +3196,20 @@ public:
             constraints[idx] = in.constraint;
             idx++;
         }
+        const size_t total_operands = idx;
         auto is_mask_operand = [&](const std::string& num) -> bool {
             size_t n = 0;
             for(char ch : num) n = n * 10 + size_t(ch - '0');
             auto it = constraints.find(n);
-            // GCC 16 的 AVX-512 intrinsic 展開會產生 %k1 形式的 opmask
-            // 運算元（constraint "k"／"Yk"）。LLVM 的 ${1:k} 是 SImode 暫存器
-            // 修飾子，不能用在 opmask 上；對 k／Yk 約束的運算元直接輸出 $N，
+            // GCC 的 %kN 若引用 k／Yk 約束的運算元，是 AVX-512 opmask 暫存器；
+            // LLVM 的 ${N:k} 是 SImode 修飾子不能用在 opmask 上，直接輸出 $N，
             // LLVM 會依 k／^Yk 約束印出 %k1（在 {%...} 內則成 {%k1}）。
             return it != constraints.end() && it->second.find('k') != std::string::npos;
         };
-        // GCC 16 的 AVX-512 內建展開會把 opmask 寫成 ${N:k} 或 %kN；
-        // 兩者對 LLVM 都必須變成 $N（由 k／^Yk 約束印出 %k1）。
-        bool avx512_tpl = tpl.find("zmm") != std::string::npos ||
-                          tpl.find("vpcmp") != std::string::npos ||
-                          tpl.find("{%") != std::string::npos;
         std::string out;
         for(size_t i = 0; i < tpl.size(); i++) {
             char c = tpl[i];
             if(c == '$') {
-                if(i + 1 < tpl.size() && tpl[i + 1] == '{') {
-                    size_t close = tpl.find('}', i + 2);
-                    if(close != std::string::npos) {
-                        std::string inner = tpl.substr(i + 2, close - (i + 2));
-                        auto colon = inner.find(":k");
-                        if(colon != std::string::npos && colon > 0) {
-                            std::string num = inner.substr(0, colon);
-                            bool digits = true;
-                            for(char ch : num) if(ch < '0' || ch > '9') digits = false;
-                            if(digits) {
-                                out += (num.size() == 1) ? "$" + num : "${" + num + "}";
-                                i = close;
-                                continue;
-                            }
-                        }
-                    }
-                }
                 out += "$$";
             } else if(c == '%') {
                 VERIFY(i + 1 < tpl.size(), "asm 模板以單獨的 % 結尾");
@@ -3282,15 +3260,20 @@ public:
                         pos = j + 1;
                         valid = true;
                     }
+                    if(valid && !num.empty()) {
+                        size_t opnum = 0;
+                        for(char ch : num) opnum = opnum * 10 + size_t(ch - '0');
+                        if(opnum >= total_operands) valid = false;
+                    }
                     if(!valid) {
-                        // 例如 %al、%eax、%cr0：這些是字面暫存器名稱，
-                        // 不是 GCC 運算元參考；保留 % 字元給 LLVM（AT&T 語法）。
-                        VERIFY(mod.empty(), "asm 模板含尚未支援的 GCC modifier",
-                               mod.empty() ? std::string("%") + n : "%" + mod + n);
+                        // 例如 %al、%eax、%cr0、%k1、%k2（OpenZFS
+                        // vdev_raidz_math_avx512bw.c 的硬編碼 opmask 暫存器）：
+                        // 這些是字面暫存器名稱，不是 GCC 運算元參考；
+                        // 保留 % 字元給 LLVM（AT&T 語法）。
                         out += '%';
                         continue;
                     }
-                    if(mod.empty() || (mod == "k" && (is_mask_operand(num) || avx512_tpl))) {
+                    if(mod.empty() || (mod == "k" && is_mask_operand(num))) {
                         if(num.size() == 1) out += "$" + num;
                         else out += "${" + num + "}";
                     } else {
